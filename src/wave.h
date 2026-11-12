@@ -13,6 +13,7 @@ class WaveMaster {
     HANDLE file_ = INVALID_HANDLE_VALUE;
     AudioFormat format_;
     uint64_t frames_ = 0;
+    std::vector<float> lastFrame_;
     void write(const void *, size_t);
     void seek(uint64_t);
     void silence(uint64_t);

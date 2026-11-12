@@ -64,6 +64,7 @@ void App::initialize() {
         settings_ = (directory / L"settings.ini").wstring();
     cameraID_ = setting(L"Camera");
     microphoneID_ = setting(L"Microphone");
+    systemAudio_ = setting(L"SystemAudio", L"0") != L"0";
     shape_ = std::clamp(_wtoi(setting(L"Shape", L"0").c_str()), 0, 2);
     mirrored_ = setting(L"Mirror", L"1") != L"0";
     crop_ = validCrop({ _wtoi(setting(L"CropLeft", L"0").c_str()) / 10000.0,
@@ -76,6 +77,7 @@ void App::initialize() {
                                 _wtoi(setting(L"PortraitCropBottom", L"10000").c_str()) / 10000.0 });
     portraitReverse_ = setting(L"PortraitReverse", L"0") != L"0";
     stageScale_ = std::clamp(_wtoi(setting(L"StageScale", L"68").c_str()) / 100.0, StageMinimum, StageMaximum);
+    stagePlain_ = setting(L"StagePlain", L"0") != L"0";
     windowCamera_.enabled = setting(L"WindowCamera", L"1") != L"0";
     windowCamera_.x = std::clamp(_wtoi(setting(L"WindowCameraX", L"10000").c_str()) / 10000.0, 0.0, 1.0);
     windowCamera_.y = std::clamp(_wtoi(setting(L"WindowCameraY", L"10000").c_str()) / 10000.0, 0.0, 1.0);
@@ -156,6 +158,7 @@ void App::initialize() {
     pause_ = makeControl(panel_, L"BUTTON", L"Pause", Pause);
     sourceButton_ = makeControl(panel_, L"BUTTON", L"Source…", SourceMenu);
     cameraButton_ = makeControl(panel_, L"BUTTON", L"Camera…", CameraMenu);
+    systemAudioButton_ = makeControl(panel_, L"BUTTON", L"Record PC audio (default output)", SystemAudio, BS_AUTOCHECKBOX);
     makeControl(cropEditor_, L"BUTTON", L"Apply crop", CropApply);
     makeControl(cropEditor_, L"BUTTON", L"Full frame", CropFull);
     makeControl(cropEditor_, L"BUTTON", L"Cancel", CropCancel);
@@ -195,6 +198,9 @@ void App::initialize() {
     bool second = RegisterHotKey(overlay_, 2, modifiers, 'P') != FALSE;
     shortcuts_ = first && second;
     microphone_.samples = [this](auto samples, int64_t time) { recorder_.audio(std::move(samples), time); };
+    systemAudioCapture_.samples = [this](auto samples, int64_t time) {
+        recorder_.audio(std::move(samples), time, true);
+    };
     if (!preview_) {
         cameras_ = Camera::devices();
         microphones_ = Microphone::devices();
@@ -232,6 +238,7 @@ void App::saveSettings() {
         r = floatingCameraRect_;
     put(L"Camera", cameraID_);
     put(L"Microphone", microphoneID_);
+    put(L"SystemAudio", systemAudio_ ? L"1" : L"0");
     put(L"Shape", std::to_wstring(shape_));
     put(L"Mirror", mirrored_ ? L"1" : L"0");
     put(L"Gain", std::to_wstring(int(microphone_.gainDB.load())));
@@ -248,6 +255,7 @@ void App::saveSettings() {
     put(L"PortraitCropBottom", std::to_wstring(int(std::lround(portraitCrop_.bottom * 10000))));
     put(L"PortraitReverse", portraitReverse_ ? L"1" : L"0");
     put(L"StageScale", std::to_wstring(int(std::lround(stageScale_ * 100))));
+    put(L"StagePlain", stagePlain_ ? L"1" : L"0");
     put(L"WindowCamera", windowCamera_.enabled ? L"1" : L"0");
     put(L"WindowCameraX", std::to_wstring(int(std::lround(windowCamera_.x * 10000))));
     put(L"WindowCameraY", std::to_wstring(int(std::lround(windowCamera_.y * 10000))));
@@ -274,6 +282,7 @@ App::~App() {
         Shell_NotifyIconW(NIM_DELETE, &tray_);
     }
     recorder_.stop();
+    systemAudioCapture_.shutdown();
     microphone_.shutdown();
     camera_.shutdown();
     for (HWND h : {cropEditor_, stage_, editorTools_, editor_, picker_, panel_, overlay_})
@@ -334,8 +343,8 @@ void App::layoutPanel() {
         MoveWindow(h, p(x), p(y), p(w), p(height), TRUE);
     };
     place(status_, 14, 12, 530, 24);
-    place(details_, 14, 40, 530, 44);
-    place(notice_, 14, 90, 530, 62);
+    place(details_, 14, 40, 530, 62);
+    place(notice_, 14, 108, 530, 44);
     place(record_, 14, 160, 105, 30);
     place(pause_, 128, 160, 105, 30);
     place(sourceButton_, 242, 160, 105, 30);
@@ -344,7 +353,8 @@ void App::layoutPanel() {
     place(gain_, 14, 202, 260, 30);
     place(meter_, 290, 208, 100, 18);
     place(GetDlgItem(panel_, Reveal), 400, 202, 142, 30);
-    RECT frame{0, 0, p(560), p(246)};
+    place(systemAudioButton_, 14, 240, 530, 24);
+    RECT frame{0, 0, p(560), p(278)};
     AdjustWindowRectExForDpi(&frame, GetWindowLongW(panel_, GWL_STYLE), FALSE,
                              GetWindowLongW(panel_, GWL_EXSTYLE), dpi);
     SetWindowPos(panel_, nullptr, 0, 0, rectWidth(frame), rectHeight(frame), SWP_NOMOVE | SWP_NOZORDER);
@@ -361,7 +371,7 @@ void App::syncMicrophone() {
     micRunning_ = needed;
     if (needed) {
         try {
-            microphone_.start(microphoneID_);
+            microphone_.start(microphoneID_, false, systemAudio_);
         } catch (const std::exception &e) {
             micRunning_ = false;
             error(e.what());
@@ -395,8 +405,8 @@ void App::update() {
     if (closing_)
         return;
     syncWindowCamera();
-    if (source_.kind == SourceKind::Window)
-        recorder_.setCameraOverlay(windowCameraSettings());
+    if (source_.kind == SourceKind::Window || desktopSource(source_.kind))
+        recorder_.setCameraOverlay(recordingCameraSettings());
     if (source_.kind == SourceKind::Stage)
         InvalidateRect(stage_, nullptr, FALSE);
     else if (cameraVisible_ && IsWindowVisible(overlay_))
@@ -404,6 +414,11 @@ void App::update() {
     if (cropping_) InvalidateRect(cropEditor_, nullptr, FALSE);
     auto state = recorder_.state();
     bool busy = state.phase != Phase::Idle;
+    if (!busy && systemAudioRunning_) {
+        systemAudioCapture_.shutdown();
+        systemAudioRunning_ = false;
+    }
+    excludeDesktopCamera(busy && desktopSource(source_.kind));
     std::wstring status = L"Ready";
     if (state.phase == Phase::Starting)
         status = L"Starting at native resolution…";
@@ -423,20 +438,32 @@ void App::update() {
         detail += L" + camera";
     if (camera_.mode.pixels())
         detail += L"\n" + camera_.name + L" · " + dimensions(camera_.mode.width, camera_.mode.height);
-    detail += L" · Mic gain " + std::to_wstring(int(microphone_.gainDB.load())) + L" dB";
+    detail += L"\nAudio: ";
+    detail += microphoneID_ != L"none" ? (systemAudio_ ? L"mic + PC" : L"mic")
+                                      : (systemAudio_ ? L"PC" : L"off");
+    if (microphoneID_ != L"none")
+        detail += L" · Mic gain " + std::to_wstring(int(microphone_.gainDB.load())) + L" dB";
     SetWindowTextW(details_, detail.c_str());
     SetWindowTextW(record_, busy ? L"Stop" : L"Record");
     SetWindowTextW(pause_, state.phase == Phase::Paused ? L"Resume" : L"Pause");
     EnableWindow(record_, !preview_ && state.phase != Phase::Saving && !picking_ && !cropping_);
     EnableWindow(cameraButton_, !busy);
+    EnableWindow(systemAudioButton_, !busy);
+    SendMessageW(systemAudioButton_, BM_SETCHECK, systemAudio_ ? BST_CHECKED : BST_UNCHECKED, 0);
+    EnableWindow(gain_, microphoneID_ != L"none");
     EnableWindow(pause_, state.phase == Phase::Recording || state.phase == Phase::Paused);
     EnableWindow(sourceButton_, state.phase != Phase::Starting && state.phase != Phase::Saving);
-    SendMessageW(meter_, PBM_SETPOS, WPARAM(std::min(1.0f, microphone_.peak.load()) * 100), 0);
+    float peak = microphoneID_ != L"none" ? microphone_.peak.load() : 0;
+    if (systemAudioRunning_)
+        peak = (peak + systemAudioCapture_.peak.load()) * (microphoneID_ != L"none" ? .5f : 1.f);
+    SendMessageW(meter_, PBM_SETPOS, WPARAM(std::min(1.0f, peak) * 100), 0);
     if (state.phase != previousPhase_) {
         if (state.phase == Phase::Paused && !state.notice.empty())
             notify(wide(state.notice));
         previousPhase_ = state.phase;
         syncMicrophone();
+        if (state.phase == Phase::Idle && !cameraVisible_ && desktopSource(source_.kind) && !preview_)
+            camera_.shutdown();
     }
     if (state.phase == Phase::Idle && state.serial != shownCompletion_) {
         shownCompletion_ = state.serial;
@@ -453,6 +480,10 @@ void App::update() {
         auto failure = microphone_.error();
         if (!failure.empty())
             recorder_.stop("Microphone stopped: " + failure);
+    }
+    if (busy && systemAudioRunning_) {
+        auto failure = systemAudioCapture_.error();
+        if (!failure.empty()) recorder_.stop("PC audio stopped: " + failure);
     }
     if (busy && source_.kind == SourceKind::Stage && !preview_) {
         try {
@@ -492,7 +523,8 @@ void App::menu(POINT position, bool sourceOnly) {
     append(sources, WindowCamera, L"Include webcam in window recordings", windowCamera_.enabled, !busy);
     append(sources, CameraOnly, crop_.full() ? L"Camera only (full frame)" : L"Camera only (cropped)", source_.kind == SourceKind::Camera);
     append(sources, CameraPortrait, L"Vertical camera (video + audio + WAV)", portraitMode());
-    append(sources, Stage, L"Camera stage — full screen\tF11", source_.kind == SourceKind::Stage);
+    append(sources, StagePlain, L"Full-screen webcam (no frame/background)", source_.kind == SourceKind::Stage && stagePlain_);
+    append(sources, Stage, L"Camera stage (animated background)", source_.kind == SourceKind::Stage && !stagePlain_);
     if (!sourceOnly) {
         append(root, 0, L"YouCam", false, false);
         append(root, Start, busy ? L"Stop recording" : L"Start recording", false,
@@ -521,7 +553,7 @@ void App::menu(POINT position, bool sourceOnly) {
         append(cameraMenu, Retry, L"Retry camera", false, !busy);
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(cameraMenu), L"Camera (maximum resolution)");
         HMENU audioMenu = CreatePopupMenu();
-        append(audioMenu, AudioNone, L"No audio", microphoneID_ == L"none", !busy);
+        append(audioMenu, AudioNone, L"Microphone off", microphoneID_ == L"none", !busy);
         try {
             microphones_ = Microphone::devices();
         } catch (...) {
@@ -530,20 +562,24 @@ void App::menu(POINT position, bool sourceOnly) {
         for (size_t i = 0; i < microphones_.size() && i < 900; ++i)
             append(audioMenu, AudioBase + int(i), escaped(microphones_[i].name),
                    microphoneID_ == microphones_[i].id, !busy);
+        AppendMenuW(audioMenu, MF_SEPARATOR, 0, nullptr);
+        append(audioMenu, SystemAudio, L"Record PC audio (default output)", systemAudio_, !busy);
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(audioMenu), L"Audio input");
-        if (!portraitMode()) {
+        if (!portraitMode() && !(source_.kind == SourceKind::Stage && stagePlain_)) {
             HMENU shapes = CreatePopupMenu();
             append(shapes, ShapeBase, L"Circle", shape_ == 0);
             append(shapes, ShapeBase + 1, L"Square", shape_ == 1);
             append(shapes, ShapeBase + 2, L"Rectangle (16:9)", shape_ == 2);
             AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(shapes), L"Shape");
         }
-        HMENU sizes = CreatePopupMenu();
-        const wchar_t *names[] = {L"Small", L"Medium", L"Large", L"Extra large"};
-        for (int i = 0; i < 4; ++i)
-            append(sizes, SizeBase + i, names[i]);
-        AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sizes), L"Size");
-        if (source_.kind == SourceKind::Stage) {
+        if (!(source_.kind == SourceKind::Stage && stagePlain_)) {
+            HMENU sizes = CreatePopupMenu();
+            const wchar_t *names[] = {L"Small", L"Medium", L"Large", L"Extra large"};
+            for (int i = 0; i < 4; ++i)
+                append(sizes, SizeBase + i, names[i]);
+            AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sizes), L"Size");
+        }
+        if (source_.kind == SourceKind::Stage && !stagePlain_) {
             append(root, StageLarger, L"Larger camera\t+ / wheel up");
             append(root, StageSmaller, L"Smaller camera\t- / wheel down");
         }
@@ -626,8 +662,16 @@ void App::command(int id) {
             POINT point{};
             GetCursorPos(&point);
             cameraMenu(point);
-        } else if (id == Stage) {
-            toggleStage();
+        } else if (id == Stage || id == StagePlain) {
+            toggleStage(id == StagePlain);
+        } else if (id == SystemAudio) {
+            if (recorder_.state().phase != Phase::Idle) return;
+            systemAudio_ = !systemAudio_;
+            microphone_.shutdown();
+            micRunning_ = false;
+            syncMicrophone();
+            saveSettings();
+            update();
         } else if (id == StageLarger || id == StageSmaller) {
             if (source_.kind == SourceKind::Stage)
                 changeStageScale(id == StageLarger ? .04 : -.04);
@@ -671,14 +715,15 @@ void App::command(int id) {
             saveSettings();
         } else if (id == HideCamera) {
             if (source_.kind == SourceKind::Stage) {
-                toggleStage();
+                toggleStage(stagePlain_);
                 return;
             }
             cameraVisible_ = !cameraVisible_;
             ShowWindow(overlay_, cameraVisible_ ? SW_SHOWNOACTIVATE : SW_HIDE);
             if (cameraVisible_ && !preview_ && !camera_.mode.pixels())
                 selectCamera(cameraID_);
-            else if (!cameraVisible_ && !cameraSource(source_.kind) && !windowCameraActive())
+            else if (!cameraVisible_ && !cameraSource(source_.kind) && !windowCameraActive() &&
+                     recorder_.state().phase == Phase::Idle)
                 camera_.shutdown();
         } else if (id == Mirror) {
             if (portraitMode() || (cameraSource(source_.kind) && recorder_.state().phase != Phase::Idle)) return;
@@ -705,6 +750,9 @@ void App::command(int id) {
                 L"Double-click the image to crop or restore the full frame. F11 opens the camera stage: "
                 L"scroll to resize the centered card, Esc to leave. The stage records the webcam over "
                 L"the animated monochrome topographic background.\n\n"
+                L"Full-screen webcam (no frame/background) fills the screen with camera pixels. "
+                L"It preserves proportions and crops the edges when needed, without borders or bands. "
+                L"F11 reopens your last full-screen style.\n\n"
                 L"Recording source: whole monitor, selected area, a window, camera frame/crop, or stage. Drag "
                 L"the area corners to resize; drag its top edge to move. Esc cancels selection.\n\n"
                 L"Vertical camera records the plain camera image with microphone audio and a separate "
@@ -716,8 +764,10 @@ void App::command(int id) {
                 L"Camera capture uses the highest resolution reported by its driver. Screen capture uses "
                 L"physical monitor pixels. Preview size never reduces the camera recording. Unsupported "
                 L"encoder resolutions produce an error instead of downscaling.\n\n"
-                L"Choose a microphone in Audio input; use the panel slider for gain. System audio is not "
-                L"recorded.",
+                L"Choose a microphone in Audio input; use the panel slider for microphone gain. "
+                L"Record PC audio independently includes sound from the default playback device "
+                L"selected when recording starts. Microphone off leaves PC audio enabled if checked. "
+                L"Turn both off for silent video. Change audio choices before recording.",
                 L"YouCam", MB_OK);
         else if (id >= ShapeBase && id < ShapeBase + 3) {
             if (portraitMode()) return;
@@ -752,6 +802,7 @@ void App::command(int id) {
             microphoneID_ = id == AudioNone ? L"none" : microphones_[id - AudioBase].id;
             syncMicrophone();
             saveSettings();
+            update();
         } else if (id >= MonitorBase && id < MonitorBase + int(monitors_.size())) {
             auto m = monitors_[id - MonitorBase];
             selectSource({SourceKind::Screen, m.handle, nullptr, m.rect, m.name});
@@ -778,28 +829,40 @@ void App::toggleRecording() {
     source_.mirror = source_.kind == SourceKind::Camera && mirrored_;
     source_.crop = cameraSource(source_.kind) ? cameraCrop() : Crop{};
     source_.portraitReverse = portraitMode() && portraitReverse_;
-    source_.cameraOverlay = source_.kind == SourceKind::Window ? windowCameraSettings() : CameraOverlay{};
+    source_.cameraOverlay = recordingCameraSettings();
+    if (source_.cameraOverlay.enabled && !camera_.frames.get(true))
+        throw std::runtime_error("Wait for the camera before recording.");
     ShowWindow(editor_, SW_HIDE);
     ShowWindow(editorTools_, SW_HIDE);
     noticeText_.clear();
     SetWindowTextW(notice_, L"");
     AudioFormat audioFormat;
-    if (microphoneID_ != L"none") {
-        if (!micRunning_) {
-            microphone_.start(microphoneID_);
-            micRunning_ = true;
-        }
-        // Start the movie only once its channel count and sample rate are known.
-        try {
+    try {
+        if (microphoneID_ != L"none") {
+            if (!micRunning_) {
+                microphone_.start(microphoneID_, false, systemAudio_);
+                micRunning_ = true;
+            }
             audioFormat = microphone_.format();
-        } catch (...) {
-            microphone_.shutdown();
-            micRunning_ = false;
-            throw;
         }
+        if (systemAudio_) {
+            systemAudioCapture_.start(L"", true, true);
+            systemAudioRunning_ = true;
+            audioFormat = systemAudioCapture_.format();
+        }
+        excludeDesktopCamera(desktopSource(source_.kind));
+        recorder_.start(source_, source_.kind == SourceKind::Stage ? &stageFrames_ : &camera_.frames,
+                        microphoneID_ != L"none" || systemAudio_, nextMoviePath(), audioFormat,
+                        systemAudio_, microphoneID_ != L"none");
+    } catch (...) {
+        systemAudioCapture_.shutdown();
+        systemAudioRunning_ = false;
+        microphone_.shutdown();
+        micRunning_ = false;
+        excludeDesktopCamera(false);
+        showEditor();
+        throw;
     }
-    recorder_.start(source_, source_.kind == SourceKind::Stage ? &stageFrames_ : &camera_.frames,
-                    microphoneID_ != L"none", nextMoviePath(), audioFormat);
     syncMicrophone();
     update();
 }
@@ -1001,7 +1064,7 @@ LRESULT App::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
             return 0;
         }
         if (wparam == VK_F11 || (wparam == VK_ESCAPE && window == stage_)) {
-            toggleStage();
+            toggleStage(stagePlain_);
             return 0;
         }
     }
@@ -1041,7 +1104,7 @@ LRESULT App::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
         if (window == cropEditor_)
             finishCrop(false);
         else if (window == stage_)
-            toggleStage();
+            toggleStage(stagePlain_);
         else if (window == panel_)
             showPanel(false);
         else if (window == picker_)

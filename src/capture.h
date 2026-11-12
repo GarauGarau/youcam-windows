@@ -2,6 +2,7 @@
 #include "common.h"
 namespace youcam {
 enum class SourceKind { Screen, Region, Window, Camera, Stage, Portrait };
+inline bool desktopSource(SourceKind kind) { return kind == SourceKind::Screen || kind == SourceKind::Region; }
 inline bool cameraSource(SourceKind kind) { return kind == SourceKind::Camera || kind == SourceKind::Portrait; }
 inline bool windowSource(SourceKind kind) { return kind == SourceKind::Window || kind == SourceKind::Stage; }
 struct Source {

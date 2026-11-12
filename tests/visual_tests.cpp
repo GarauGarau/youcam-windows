@@ -50,6 +50,31 @@ int wmain(int argc, wchar_t **argv) {
                     "Portrait preview must have square opaque corners, no mask and no shadow.");
         }
         if (argc > 1) saveBitmap(plain, std::filesystem::path(argv[1]) / L"portrait.png");
+        // A deliberately mismatched aspect ratio must still be camera pixels
+        // right through every edge/corner: no letterboxing, mask or shadow.
+        Frame solid(320, 180);
+        solid.capturedAt = 123456;
+        for (size_t i = 0; i < solid.bgra.size(); i += 4) {
+            solid.bgra[i] = 70; solid.bgra[i + 1] = 100;
+            solid.bgra[i + 2] = 150; solid.bgra[i + 3] = 255;
+        }
+        for (auto size : {std::pair{400, 300}, std::pair{180, 320}, std::pair{640, 180}}) {
+            auto full = composeFullScreen(size.first, size.second, &solid, {.1, .1, .9, .9}, true);
+            require(full.capturedAt == solid.capturedAt, "Borderless stage must retain the camera capture time.");
+            for (size_t i = 0; i < full.bgra.size(); i += 4)
+                require(full.bgra[i] == 70 && full.bgra[i + 1] == 100 &&
+                        full.bgra[i + 2] == 150 && full.bgra[i + 3] == 255,
+                        "Borderless full screen must contain only opaque camera pixels, including the edges.");
+        }
+        auto full = composeFullScreen(640, 360, &camera, {}, false);
+        auto mirror = composeFullScreen(640, 360, &camera, {}, true);
+        for (uint32_t y = 0; y < full.height; ++y) for (uint32_t x = 0; x < full.width; ++x)
+            for (int c = 0; c < 4; ++c)
+                require(full.bgra[(size_t(y) * full.width + x) * 4 + c] ==
+                        mirror.bgra[(size_t(y) * full.width + full.width - 1 - x) * 4 + c],
+                        "Borderless mirroring must preserve framing and pixels.");
+        if (argc > 1) saveBitmap(composeFullScreen(1280, 800, &camera, {}, false),
+                                std::filesystem::path(argv[1]) / L"stage-borderless.png");
         auto terrain = topography(1280, 800, 0);
         auto moved = topography(1280, 800, 8);
         require(terrain.bgra != moved.bgra, "Topographic background must animate.");
@@ -106,6 +131,19 @@ int wmain(int argc, wchar_t **argv) {
         require(movedRect.left < cameraRect.left && movedRect.top < cameraRect.top,
                 "Webcam placement must support moving to a different corner.");
         Frame largeWindow(3840, 2160);
+        auto desktop = overlay;
+        desktop.absolute = true;
+        desktop.left = -40;
+        desktop.top = 10;
+        desktop.width = 200;
+        desktop.height = 160;
+        auto desktopRect = windowCameraRect(1280, 800, desktop);
+        require(desktopRect.left == -40 && desktopRect.top == 10 && desktopRect.right == 160 && desktopRect.bottom == 170,
+                "Desktop composition must retain physical placement, including region clipping.");
+        auto desktopImage = composeWindow(background, camera, desktop);
+        require(desktopImage.capturedAt == camera.capturedAt && desktopImage.bgra[(80 * 1280 + 40) * 4] < 100 &&
+                desktopImage.bgra[(400 * 1280 + 600) * 4] == background.bgra[(400 * 1280 + 600) * 4],
+                "Desktop webcam must retain capture time and leave unrelated screen pixels intact.");
         auto largeComposition = composeWindow(largeWindow, camera, overlay);
         require(largeComposition.width == 3840 && largeComposition.height == 2160,
                 "Window + webcam composition must preserve 4K resolution.");

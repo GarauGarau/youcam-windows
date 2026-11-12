@@ -58,6 +58,10 @@ struct CameraOverlay {
     Crop crop;
     // Position in the available travel area, independent of desktop coordinates.
     double x = 1, y = 1, size = .24;
+    // Screen/region capture uses the floating preview's physical placement.
+    // Signed coordinates allow the card to cross a monitor/region edge.
+    bool absolute = false;
+    int left = 0, top = 0, width = 0, height = 0;
 };
 inline Crop validCrop(Crop c) {
     if (!std::isfinite(c.left) || !std::isfinite(c.top) || !std::isfinite(c.right) ||

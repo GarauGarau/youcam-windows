@@ -1,4 +1,5 @@
 #include "recorder.h"
+#include "visuals.h"
 #include <iostream>
 using namespace youcam;
 namespace {
@@ -152,9 +153,47 @@ void longRecording(const std::filesystem::path &path, bool stress = false) {
               << seconds * 30 << " frames, delayed microphone, three aligned cues; drift "
               << drift / 10000.0 << " ms.\n";
 }
-void segment(Recorder &recorder, Frames &frames, int64_t base, bool irregular) {
+void audioClockGaps(const std::filesystem::path &path) {
+    Movie movie;
+    movie.start(path, 64, 48, true);
+    // Capture clocks need not match the nominal sample rate exactly. Preserve
+    // both a missing packet and cumulative one-sample gaps in AAC as in WAV.
+    constexpr int64_t rate = 48000, end = 6 * rate;
+    const int64_t cues[] = {rate / 2, rate * 5 / 2, rate * 11 / 2};
+    for (int64_t frameIndex = 0; frameIndex < 180; ++frameIndex) {
+        Frame frame(64, 48);
+        const auto time = frameIndex * 10000000 / 30;
+        for (auto cue : cues)
+            if (time >= cue * 10000000 / rate && time < (cue + 4800) * 10000000 / rate)
+                std::fill(frame.bgra.begin(), frame.bgra.end(), uint8_t(255));
+        movie.video(frame, time, 333334);
+    }
+    for (int64_t start = 0; start < end; start += 481) {
+        if (start >= rate && start < rate + rate / 5) continue;
+        std::vector<float> samples(size_t(std::min<int64_t>(480, end - start)), 0);
+        for (size_t i = 0; i < samples.size(); ++i)
+            for (auto cue : cues)
+                if (start + int64_t(i) >= cue && start + int64_t(i) < cue + 4800)
+                    samples[i] = float(.36 * std::sin((start + i) * 6.283185307179586 * 1000 / rate));
+        movie.audio(samples, start * 10000000 / rate);
+    }
+    movie.finish();
+    const auto video = markers(path, false, 180);
+    const auto audio = markers(path, true);
+    const auto master = markers(wavePath(path), true);
+    require(video.size() == 3 && audio.size() == 3 && master.size() == 3,
+            "Audio clock-gap fixture lost a marker.");
+    for (size_t i = 0; i < audio.size(); ++i) {
+        std::cout << "Clock-gap cue " << i + 1 << ": AAC minus WAV "
+                  << (audio[i] - master[i]) / 10000.0 << " ms\n";
+        require(std::abs(audio[i] - master[i]) < 100000,
+                "AAC removed capture-clock gaps and moved speech relative to WAV/video.");
+    }
+}
+void segment(Recorder &recorder, Frames &frames, int64_t base, bool irregular, int audioMode = 0) {
     constexpr int64_t delay = 1800000; // Simulated camera delivery delay: 180 ms.
     int audioPacket = 0, videoFrame = 0;
+    int systemPacket = 0;
     int cadence = 0;
     constexpr int steps[] = {2, 3, 2, 3, 4, 1}; // About 12 fps, like the affected recordings.
     auto deadline = base + 12000000;
@@ -166,8 +205,26 @@ void segment(Recorder &recorder, Frames &frames, int64_t base, bool irregular) {
             if (audioPacket >= 50 && audioPacket < 60)
                 for (size_t i = 0; i < sound.size(); ++i)
                     sound[i] = float((12000.0 / 32768) * std::sin((i + audioPacket * 480) * 6.283185307179586 * 1000 / 48000));
-            recorder.audio(std::move(sound), time);
+            if (audioMode) {
+                std::vector<float> stereo(sound.size() * 2);
+                for (size_t i = 0; i < sound.size(); ++i)
+                    stereo[i * 2] = stereo[i * 2 + 1] = sound[i];
+                recorder.audio(std::move(stereo), time);
+            } else recorder.audio(std::move(sound), time);
             ++audioPacket;
+        }
+        // Loopback arrives 80 ms after the microphone, on its own callback
+        // schedule, yet its capture timestamp belongs at the same video cue.
+        while (audioMode && base + int64_t(systemPacket + 1) * 100000 + 800000 <= now) {
+            if (audioMode < 3) {
+                std::vector<float> sound(960, 0);
+                if (systemPacket >= 50 && systemPacket < 60)
+                    for (size_t i = 0; i < 480; ++i)
+                        sound[i * 2] = sound[i * 2 + 1] = float((12000.0 / 32768) *
+                            std::sin((i + systemPacket * 480) * 6.283185307179586 * 1000 / 48000));
+                recorder.audio(std::move(sound), base + int64_t(systemPacket) * 100000, true);
+            }
+            ++systemPacket;
         }
         while (base + int64_t(videoFrame) * 10000000 / 30 + delay <= now) {
             Frame frame(64, 48);
@@ -183,12 +240,65 @@ void segment(Recorder &recorder, Frames &frames, int64_t base, bool irregular) {
 int main(int argc, char **argv) {
     std::filesystem::path path;
     const bool stress = argc == 2 && std::string(argv[1]) == "--stress";
+    const bool desktop = argc == 2 && std::string(argv[1]) == "--desktop";
+    const bool mixedRun = argc == 2 && std::string(argv[1]) == "--mixed";
     const bool keep = stress || (argc == 2 && std::string(argv[1]) == "--keep");
     try {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         Apartment apartment;
         check(MFStartup(MF_VERSION), "Start multimedia");
         const auto prefix = std::filesystem::temp_directory_path() /
                             (L"YouCam-sync-" + std::to_wstring(GetCurrentProcessId()));
+        if (desktop) {
+            const auto display = monitors().front();
+            for (auto kind : {SourceKind::Screen, SourceKind::Region}) {
+                path = prefix.wstring() + (kind == SourceKind::Screen ? L"-screen.mp4" : L"-region.mp4");
+                Source source{kind, display.handle, nullptr, display.rect, L"Desktop lip-sync fixture"};
+                if (kind == SourceKind::Region) {
+                    source.area.right = source.area.left + 96;
+                    source.area.bottom = source.area.top + 64;
+                }
+                source.cameraOverlay.enabled = true;
+                source.cameraOverlay.absolute = true;
+                source.cameraOverlay.shape = PlainCameraShape;
+                source.cameraOverlay.mirror = false;
+                source.cameraOverlay.width = 64;
+                source.cameraOverlay.height = 48;
+                Frames frames;
+                Frame initial(64, 48);
+                initial.capturedAt = clock100ns() - 1800000;
+                frames.put(std::move(initial));
+                Recorder recorder;
+                recorder.start(source, &frames, true, path);
+                for (int i = 0; i < 500 && recorder.state().phase == Phase::Starting; ++i) Sleep(10);
+                require(recorder.state().phase == Phase::Recording, recorder.state().error.c_str());
+                segment(recorder, frames, clock100ns(), false);
+                recorder.pause();
+                Sleep(120);
+                recorder.resume();
+                segment(recorder, frames, clock100ns(), true);
+                recorder.stop();
+                require(recorder.state().error.empty(), recorder.state().error.c_str());
+                const auto video = markers(path, false), audio = markers(path, true);
+                require(video.size() == 2 && audio.size() == 2, "Screen/region recording lost the independent camera cues.");
+                for (size_t i = 0; i < video.size(); ++i) {
+                    const auto skew = std::abs(video[i] - audio[i]);
+                    std::cout << (kind == SourceKind::Screen ? "Screen" : "Region") << " cue " << i + 1
+                              << ": A/V skew " << skew / 10000.0 << " ms" << std::endl;
+                    require(skew < 600000, "Desktop preview latency leaked into webcam lip sync.");
+                }
+                std::filesystem::remove(path);
+                std::filesystem::remove(wavePath(path));
+            }
+            MFShutdown();
+            std::cout << "PASS: screen/region lip sync with 180 ms camera delay and pause/resume.\n";
+            return 0;
+        }
+        if (!mixedRun) {
+        path = prefix.wstring() + L"-gaps.mp4";
+        audioClockGaps(path);
+        if (keep) std::cout << "Fixture: " << path << '\n';
+        else { std::filesystem::remove(path); std::filesystem::remove(wavePath(path)); }
         path = prefix.wstring() + L"-long.mp4";
         longRecording(path, stress);
         if (keep) std::cout << "Fixture: " << path << '\n';
@@ -197,7 +307,16 @@ int main(int argc, char **argv) {
             MFShutdown();
             return 0;
         }
-        for (bool irregular : {false, true}) for (auto kind : {SourceKind::Camera, SourceKind::Portrait, SourceKind::Stage}) {
+        }
+        struct Case { bool irregular; SourceKind kind; int audioMode; };
+        std::vector<Case> cases;
+        if (mixedRun) cases = {{false, SourceKind::Camera, 1}, {true, SourceKind::Stage, 1},
+                              {true, SourceKind::Portrait, 2}, {true, SourceKind::Camera, 3},
+                              {false, SourceKind::Stage, 4}};
+        else for (bool irregular : {false, true})
+            for (auto kind : {SourceKind::Camera, SourceKind::Portrait, SourceKind::Stage})
+                cases.push_back({irregular, kind, 0});
+        for (auto [irregular, kind, audioMode] : cases) {
         path = prefix.wstring() + (kind == SourceKind::Camera ? L"-camera" : kind == SourceKind::Portrait ? L"-portrait" : L"-stage") +
                (irregular ? L"-irregular.mp4" : L"-regular.mp4");
         Frames frames;
@@ -206,12 +325,18 @@ int main(int argc, char **argv) {
         frames.put(std::move(initial));
         Recorder recorder;
         recorder.start({kind, nullptr, kind == SourceKind::Stage ? GetDesktopWindow() : nullptr,
-                        {}, L"Delayed synthetic camera/scene"}, &frames, true, path);
+                        {}, L"Delayed synthetic camera/scene"}, &frames, true, path, {},
+                        audioMode != 0, audioMode != 2 && audioMode != 4);
         for (int i = 0; i < 500 && recorder.state().phase == Phase::Starting; ++i) Sleep(10);
         require(recorder.state().phase == Phase::Recording, recorder.state().error.c_str());
-        segment(recorder, frames, clock100ns(), irregular);
+        segment(recorder, frames, clock100ns(), irregular, audioMode);
         recorder.pause();
         auto paused = recorder.state().elapsed;
+        if (audioMode) {
+            // Packets received while paused must not leak into either output.
+            recorder.audio(std::vector<float>(960, 1), clock100ns(), true);
+            recorder.audio(std::vector<float>(960, 1), clock100ns());
+        }
         Sleep(120);
         require(recorder.state().elapsed == paused, "Pause must freeze the recording clock.");
         // A white frame captured during the pause arrives after Resume. It must
@@ -221,11 +346,18 @@ int main(int argc, char **argv) {
         inFlight.capturedAt = clock100ns() - 500000;
         recorder.resume();
         frames.put(std::move(inFlight));
-        segment(recorder, frames, clock100ns(), irregular);
+        segment(recorder, frames, clock100ns(), irregular, audioMode);
         recorder.stop();
         require(recorder.state().error.empty(), recorder.state().error.c_str());
         auto video = markers(path, false), audio = markers(path, true);
         auto master = markers(wavePath(path), true);
+        if (audioMode == 4) {
+            require(audio.empty() && master.empty(), "Disabled microphone or paused PC audio leaked into a quiet recording.");
+            require(video.size() == 2, "Quiet PC audio must not stall video recording.");
+            std::filesystem::remove(path);
+            std::filesystem::remove(wavePath(path));
+            continue;
+        }
         require(master.size() == 2, "Lossless WAV lost a pause/resume marker.");
         require(video.size() == 2 && audio.size() == 2, "Expected two matching A/V markers, including after Resume.");
         for (size_t i = 0; i < video.size(); ++i) {

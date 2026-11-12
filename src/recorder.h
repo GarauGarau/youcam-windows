@@ -41,6 +41,7 @@ class Recorder {
     struct AudioPacket {
         std::vector<float> samples;
         int64_t time;
+        bool system = false;
     };
     mutable std::mutex mutex_;
     std::condition_variable condition_;
@@ -54,6 +55,7 @@ class Recorder {
     std::deque<AudioPacket> audio_;
     size_t queuedSamples_ = 0;
     AudioFormat audioFormat_;
+    bool systemAudio_ = false, microphoneAudio_ = true, audioEnabled_ = false;
     void run(Source, Frames *, bool, std::filesystem::path);
 
   public:
@@ -62,11 +64,12 @@ class Recorder {
     }
     // For Stage, pass the rendered scene frames; nullptr retains WGC capture.
     // For Camera/Portrait/Window, pass the webcam's native frames.
-    void start(Source, Frames *camera, bool audio, const std::filesystem::path &, AudioFormat = {});
+    void start(Source, Frames *camera, bool audio, const std::filesystem::path &, AudioFormat = {},
+               bool systemAudio = false, bool microphoneAudio = true);
     void stop(const std::string &error = "");
     void pause(const std::string &reason = "");
     void resume();
-    void audio(std::vector<float>, int64_t timestamp);
+    void audio(std::vector<float>, int64_t timestamp, bool system = false);
     void setCameraOverlay(CameraOverlay);
     RecordingState state() const;
 };

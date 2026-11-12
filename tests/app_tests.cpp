@@ -74,6 +74,21 @@ struct AppTest {
         app.mirrored_ = true;
         app.stageScale_ = .68;
         pump(80);
+        const auto desktopOverlay = app.recordingCameraSettings();
+        RECT previewRect{};
+        GetWindowRect(app.overlay_, &previewRect);
+        require(desktopOverlay.enabled && desktopOverlay.absolute &&
+                desktopOverlay.left == previewRect.left + ShadowMargin - app.source_.area.left &&
+                desktopOverlay.top == previewRect.top + ShadowMargin - app.source_.area.top &&
+                desktopOverlay.width == rectWidth(previewRect) - 2 * ShadowMargin,
+                "Screen recording must compose the camera at its exact physical preview position.");
+        app.excludeDesktopCamera(true);
+        DWORD desktopAffinity = 0;
+        require(GetWindowDisplayAffinity(app.overlay_, &desktopAffinity) && desktopAffinity == WDA_EXCLUDEFROMCAPTURE,
+                "Screen recording must exclude the delayed desktop camera preview.");
+        app.excludeDesktopCamera(false);
+        require(GetWindowDisplayAffinity(app.overlay_, &desktopAffinity) && desktopAffinity == WDA_NONE,
+                "Stopping screen recording must restore normal preview capture.");
         SendMessageW(app.overlay_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(140, 140));
         pump(50);
         require(app.cropping_ && IsWindowVisible(app.cropEditor_), "Double click must open crop editor.");
@@ -146,6 +161,35 @@ struct AppTest {
         SendMessageW(app.stage_, WM_KEYDOWN, VK_ESCAPE, 0);
         require(app.source_.kind != SourceKind::Stage && !IsWindowVisible(app.stage_),
                 "Esc must restore the previous recording source.");
+        const auto originalSource = app.source_.kind;
+        app.command(commands::StagePlain);
+        pump(80);
+        require(app.stagePlain_ && app.source_.kind == SourceKind::Stage && IsWindowVisible(app.stage_),
+                "The borderless source must open a full-screen camera stage.");
+        const auto scale = app.stageScale_;
+        SendMessageW(app.stage_, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
+        require(app.stageScale_ == scale, "Resizing must not introduce a border in full-screen mode.");
+        auto scene = app.stageFrames_.get();
+        auto expected = composeFullScreen(rectWidth(stageRect), rectHeight(stageRect),
+                                          app.cameraFrame().get(), app.crop_, app.mirrored_);
+        require(scene && scene->bgra == expected.bgra, "Borderless recording frames must match the displayed scene.");
+        app.command(commands::Stage);
+        require(!app.stagePlain_ && app.source_.kind == SourceKind::Stage,
+                "Switching full-screen style must keep the stage open.");
+        app.command(commands::StagePlain);
+        SendMessageW(app.stage_, WM_KEYDOWN, VK_ESCAPE, 0);
+        require(app.source_.kind == originalSource, "Changing style must not overwrite the return source.");
+        SendMessageW(app.overlay_, WM_KEYDOWN, VK_F11, 0);
+        require(app.stagePlain_, "F11 must reopen the last selected full-screen style.");
+        SendMessageW(app.stage_, WM_KEYDOWN, VK_ESCAPE, 0);
+        app.command(commands::SystemAudio);
+        require(app.systemAudio_ && app.microphoneID_ == L"none" &&
+                SendMessageW(app.systemAudioButton_, BM_GETCHECK, 0, 0) == BST_CHECKED,
+                "PC-only audio must be selectable and reflected in the recording panel.");
+        app.command(commands::AudioNone);
+        require(app.systemAudio_, "Turning off the microphone must not disable PC audio.");
+        app.command(commands::SystemAudio);
+        require(!app.systemAudio_, "PC audio must be independently switchable off.");
         RECT floating{};
         GetWindowRect(app.overlay_, &floating);
         HWND fixture = CreateWindowExW(0, L"STATIC", L"Window camera layout fixture",
@@ -267,6 +311,8 @@ struct AppTest {
             app.portraitReverse_ = true;
             app.portraitCrop_ = {.1, .2, .8, .9};
             app.crop_ = {.3, .1, .7, .9};
+            app.stagePlain_ = true;
+            app.systemAudio_ = true;
             // Only settings persistence is enabled; capture stays synthetic.
             app.preview_ = false;
             app.saveSettings();
@@ -275,7 +321,7 @@ struct AppTest {
         {
             App app(GetModuleHandleW(nullptr), true, path.wstring());
             require(app.portraitMode() && app.portraitReverse_ && app.portraitCrop_.left == .1 &&
-                    app.portraitCrop_.bottom == .9 && app.crop_.left == .3,
+                    app.portraitCrop_.bottom == .9 && app.crop_.left == .3 && app.stagePlain_ && app.systemAudio_,
                     "Restart must restore portrait source, direction and independent crops.");
         }
         std::cout << "PASS: portrait settings survive restart.\n";

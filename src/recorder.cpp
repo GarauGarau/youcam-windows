@@ -1,5 +1,6 @@
 #include "recorder.h"
 #include "visuals.h"
+#include "audio_mix.h"
 #include <codecapi.h>
 #include <cstring>
 #include <iomanip>
@@ -202,14 +203,18 @@ RecordingState Recorder::state() const {
         result.elapsed = timeline_.time(clock100ns());
     return result;
 }
-void Recorder::start(Source source, Frames *camera, bool audio, const std::filesystem::path &path, AudioFormat format) {
+void Recorder::start(Source source, Frames *camera, bool audio, const std::filesystem::path &path,
+                     AudioFormat format, bool systemAudio, bool microphoneAudio) {
     if (state().phase != Phase::Idle)
         return;
     if (thread_.joinable())
         thread_.join();
     {
         std::lock_guard lock(mutex_);
-        audioFormat_ = format;
+        audioFormat_ = systemAudio ? AudioFormat{48000, 2, 3} : format;
+        systemAudio_ = audio && systemAudio;
+        microphoneAudio_ = audio && microphoneAudio;
+        audioEnabled_ = audio;
         state_ = {};
         state_.serial = ++serial_;
         state_.phase = Phase::Starting;
@@ -257,9 +262,10 @@ void Recorder::stop(const std::string &error) {
     if (thread_.joinable())
         thread_.join();
 }
-void Recorder::audio(std::vector<float> samples, int64_t timestamp) {
+void Recorder::audio(std::vector<float> samples, int64_t timestamp, bool system) {
     std::lock_guard lock(mutex_);
-    if (state_.phase != Phase::Recording || stop_)
+    if (state_.phase != Phase::Recording || stop_ || !audioEnabled_ ||
+        (system ? !systemAudio_ : !microphoneAudio_))
         return;
     const auto rate = audioFormat_.rate;
     const auto channels = audioFormat_.channels;
@@ -279,7 +285,7 @@ void Recorder::audio(std::vector<float> samples, int64_t timestamp) {
         timeline_.pause(clock100ns());
         return;
     }
-    audio_.push_back({std::move(samples), timeline_.time(timestamp)});
+    audio_.push_back({std::move(samples), timeline_.time(timestamp), system});
     condition_.notify_all();
 }
 void Recorder::run(Source source, Frames *camera, bool withAudio, std::filesystem::path path) {
@@ -289,10 +295,11 @@ void Recorder::run(Source source, Frames *camera, bool withAudio, std::filesyste
     bool wroteVideo = false;
     std::shared_ptr<const Frame> pendingVideo;
     int64_t pendingTime = 0;
+    AudioMixBuffer mixer(microphoneAudio_);
     try {
         // The compositor runs on this worker, independently of preview visibility.
         std::unique_ptr<Drawing> drawing;
-        if (source.kind == SourceKind::Window)
+        if (source.kind == SourceKind::Window || desktopSource(source.kind))
             drawing = std::make_unique<Drawing>();
         Frames *frames = camera;
         const bool directStage = source.kind == SourceKind::Stage && camera;
@@ -351,9 +358,24 @@ void Recorder::run(Source source, Frames *camera, bool withAudio, std::filesyste
                 queuedSamples_ = 0;
             }
             for (auto &packet : packets) {
-                auto time = std::max(packet.time, audioEnd);
-                movie.audio(packet.samples, time);
-                audioEnd = time + int64_t(packet.samples.size() / audioFormat_.channels) * 10000000 / audioFormat_.rate;
+                if (systemAudio_) mixer.append(packet.samples, packet.time, packet.system);
+                else {
+                    auto time = std::max(packet.time, audioEnd);
+                    movie.audio(packet.samples, time);
+                    audioEnd = time + int64_t(packet.samples.size() / audioFormat_.channels) * 10000000 / audioFormat_.rate;
+                }
+            }
+            if (systemAudio_) {
+                // Allow 200 ms for independent WASAPI callbacks without shifting
+                // samples on the timeline. Silence is emitted if the PC is quiet.
+                const auto until = stopping || paused ? elapsed :
+                                   std::max<int64_t>(0, elapsed - 2000000) / 100000 * 100000;
+                for (;;) {
+                    const auto time = mixer.timestamp();
+                    auto mixed = mixer.take(until);
+                    if (mixed.empty()) break;
+                    movie.audio(mixed, time);
+                }
             }
             if (stopping)
                 break;
@@ -385,10 +407,11 @@ void Recorder::run(Source source, Frames *camera, bool withAudio, std::filesyste
                 transformed = rotateFrame(*pixels, turns);
                 pixels = &transformed;
             }
-            if (source.kind == SourceKind::Window && overlay.enabled) {
+            const bool composedCamera = (source.kind == SourceKind::Window || desktopSource(source.kind)) && overlay.enabled;
+            if (composedCamera) {
                 auto cameraFrame = camera ? camera->get(true) : nullptr;
                 if (!cameraFrame)
-                    throw std::runtime_error("No live webcam frame is available for window + camera recording.");
+                    throw std::runtime_error("No live webcam frame is available for the recording.");
                 transformed = composeWindow(*frame, *cameraFrame, overlay);
                 pixels = &transformed;
             }
@@ -403,15 +426,16 @@ void Recorder::run(Source source, Frames *camera, bool withAudio, std::filesyste
             // Camera and composed-camera images must share the microphone's
             // capture clock. Assigning the encoder's current time here shifts
             // speech by the entire camera/decode/render delay.
-            bool timedCamera = cameraSource(source.kind) || directStage ||
-                               (source.kind == SourceKind::Window && overlay.enabled);
             int64_t videoTime = frameNumber * 10000000 / 30;
-            if (timedCamera && pixels->capturedAt) {
+            const bool timedCamera = cameraSource(source.kind) || directStage || composedCamera;
+            if (pixels->capturedAt) {
                 // Frames still in flight at Start/Resume belong to the previous
                 // segment. Never move them forward into the new segment.
-                if (pixels->capturedAt < activeSince)
+                if (timedCamera && pixels->capturedAt < activeSince)
                     continue;
-                videoTime = videoTimeline.time(pixels->capturedAt);
+                // An unchanged desktop can retain its first WGC image;
+                // seed that static interval at Start/Resume.
+                videoTime = videoTimeline.time(std::max(pixels->capturedAt, activeSince));
             }
             if (pendingVideo && videoTime <= pendingTime)
                 continue;
@@ -440,6 +464,22 @@ void Recorder::run(Source source, Frames *camera, bool withAudio, std::filesyste
         state_.phase = Phase::Saving;
     }
     capture.stop();
+    try {
+        if (systemAudio_ && pendingVideo) {
+            // Also flush the short mixing buffer after device loss or a video
+            // error; those paths can bypass the normal stopping iteration.
+            const auto until = state().elapsed;
+            for (;;) {
+                const auto time = mixer.timestamp();
+                auto mixed = mixer.take(until);
+                if (mixed.empty()) break;
+                movie.audio(mixed, time);
+            }
+        }
+    } catch (const std::exception &error) {
+        std::lock_guard lock(mutex_);
+        state_.error += std::string(" ") + error.what();
+    }
     try {
         if (pendingVideo) {
             movie.video(*pendingVideo, pendingTime, std::max<int64_t>(1, state().elapsed - pendingTime));

@@ -10,7 +10,7 @@ class Microphone {
     bool started_ = false;
     AudioFormat format_;
     bool raw_ = false;
-    void read(std::wstring id);
+    void read(std::wstring id, bool loopback, bool stereo);
 
   public:
     std::atomic<float> peak{0};
@@ -20,7 +20,9 @@ class Microphone {
         shutdown();
     }
     static std::vector<Device> devices();
-    void start(const std::wstring &id);
+    // Stereo requests Windows' high-quality conversion to 48 kHz float for mixing.
+    // The default microphone path continues to capture its native format.
+    void start(const std::wstring &id, bool loopback = false, bool stereo = false);
     void shutdown();
     AudioFormat format();
     bool raw() const { std::lock_guard lock(mutex_); return raw_; }

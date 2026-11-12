@@ -17,6 +17,8 @@ Frame cameraTile(const Frame *, int width, int height, int shape, Crop, bool mir
 Frame topography(int width, int height, double seconds);
 Frame composeStage(const Frame &terrain, const Frame *camera, Crop, bool mirror, double scale,
                    const std::wstring &message = L"");
+Frame composeFullScreen(int width, int height, const Frame *camera, Crop, bool mirror,
+                        const std::wstring &message = L"");
 RECT stageCard(int width, int height, double scale, const Frame *, Crop);
 RECT windowCameraRect(int width, int height, const CameraOverlay &);
 Frame composeWindow(const Frame &window, const Frame &camera, const CameraOverlay &);

@@ -61,6 +61,7 @@ void WaveMaster::open(const std::filesystem::path &path, AudioFormat format) {
         throw std::runtime_error("Invalid microphone format for WAV.");
     format_ = format;
     frames_ = 0;
+    lastFrame_.clear();
     file_ = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
                         FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file_ == INVALID_HANDLE_VALUE)
@@ -68,6 +69,7 @@ void WaveMaster::open(const std::filesystem::path &path, AudioFormat format) {
     header();
 }
 void WaveMaster::silence(uint64_t frames) {
+    if (frames) lastFrame_.assign(format_.channels, 0);
     std::vector<float> zeros(size_t(format_.rate / 10) * format_.channels, 0);
     while (frames) {
         auto count = std::min<uint64_t>(frames, zeros.size() / format_.channels);
@@ -82,10 +84,32 @@ void WaveMaster::append(const std::vector<float> &samples, int64_t timestamp) {
         throw std::runtime_error("Invalid lossless audio packet.");
     // Round to the nearest sample; flooring 100 ns timestamps would lose samples.
     const auto start = uint64_t((timestamp * format_.rate + 5000000) / 10000000);
-    if (start > frames_) silence(start - frames_);
+    if (start > frames_) {
+        const auto gap = start - frames_;
+        // QPC and the microphone's sample clock drift slightly. Inserting a
+        // literal zero for each fractional-clock correction makes a click in
+        // an otherwise continuous waveform. Interpolate only sub-ms gaps;
+        // startup and actual missing packets remain silence. Captured samples
+        // are never filtered or rewritten, and the QPC-aligned length is kept.
+        if (gap < std::max<uint32_t>(1, format_.rate / 1000) &&
+            !lastFrame_.empty() && !samples.empty()) {
+            std::vector<float> bridge(size_t(gap) * format_.channels);
+            for (uint64_t i = 0; i < gap; ++i) {
+                const double fraction = double(i + 1) / double(gap + 1);
+                for (uint16_t channel = 0; channel < format_.channels; ++channel)
+                    bridge[size_t(i) * format_.channels + channel] = float(
+                        lastFrame_[channel] + (double(samples[channel]) - lastFrame_[channel]) * fraction);
+            }
+            write(bridge.data(), bridge.size() * sizeof(float));
+            frames_ += gap;
+        } else silence(gap);
+    }
     const auto skip = std::min<uint64_t>(frames_ - start, samples.size() / format_.channels);
     const auto count = samples.size() - size_t(skip) * format_.channels;
-    if (count) write(samples.data() + size_t(skip) * format_.channels, count * 4);
+    if (count) {
+        write(samples.data() + size_t(skip) * format_.channels, count * 4);
+        lastFrame_.assign(samples.end() - format_.channels, samples.end());
+    }
     frames_ += count / format_.channels;
 }
 void WaveMaster::finish(int64_t duration) {

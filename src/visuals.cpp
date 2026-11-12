@@ -165,7 +165,40 @@ Frame composeStage(const Frame &terrain, const Frame *frame, Crop crop, bool mir
     g.DrawImage(&camera, int(rect.left) - ShadowMargin, int(rect.top) - ShadowMargin);
     return image;
 }
+Frame composeFullScreen(int width, int height, const Frame *frame, Crop crop, bool mirror,
+                        const std::wstring &message) {
+    Frame image(width, height);
+    image.capturedAt = frame ? frame->capturedAt : 0;
+    {
+        Bitmap surface(width, height, width * 4, PixelFormat32bppPARGB, image.bgra.data());
+        Graphics g(&surface);
+        g.Clear(Color(255, 24, 24, 24));
+        RectF area(0, 0, float(width), float(height));
+        if (frame) drawImage(g, *frame, area, crop, false, true);
+        else {
+            Font font(L"Segoe UI", 18, FontStyleRegular, UnitPixel);
+            SolidBrush ink(Color(255, 225, 225, 225));
+            StringFormat format;
+            format.SetAlignment(StringAlignmentCenter);
+            format.SetLineAlignment(StringAlignmentCenter);
+            g.DrawString(message.c_str(), -1, &font, area, &format, &ink);
+        }
+    }
+    // Reflect the rendered pixels exactly. GDI+'s negative-width image mapping
+    // can shift the sampling grid by a pixel and expose a different edge.
+    if (frame && mirror)
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width / 2; ++x) {
+                auto left = image.bgra.begin() + (size_t(y) * width + x) * 4;
+                auto right = image.bgra.begin() + (size_t(y) * width + width - 1 - x) * 4;
+                std::swap_ranges(left, left + 4, right);
+            }
+    return image;
+}
 RECT windowCameraRect(int width, int height, const CameraOverlay &overlay) {
+    if (overlay.absolute)
+        return {overlay.left, overlay.top, overlay.left + std::max(1, overlay.width),
+                overlay.top + std::max(1, overlay.height)};
     double aspect = overlay.shape == 2 ? 16.0 / 9.0 : 1.0;
     int inset = std::min(ShadowMargin + 8, std::max(0, std::min(width, height) / 5));
     int availableWidth = std::max(1, width - 2 * inset);

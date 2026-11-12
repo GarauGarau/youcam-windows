@@ -35,7 +35,7 @@ std::shared_ptr<const Frame> awaitPixels(Frames &frames, Predicate predicate, co
     throw std::runtime_error(message);
 }
 void inspectMovie(const std::filesystem::path &path, UINT32 width, UINT32 height, bool audio,
-                  const Frame *expected = nullptr) {
+                  const Frame *expected = nullptr, bool edges = false) {
     ComPtr<IMFSourceReader> reader;
     check(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader), "Open saved MP4");
     ComPtr<IMFMediaType> type;
@@ -87,11 +87,15 @@ void inspectMovie(const std::filesystem::path &path, UINT32 width, UINT32 height
                     }
                 }
                 bool matches = true;
-                for (auto y : {height / 4, height * 3 / 4}) for (auto x : {width / 4, width * 3 / 4})
+                auto rows = edges ? std::vector<UINT32>{0, height / 2, height - 1}
+                                  : std::vector<UINT32>{height / 4, height * 3 / 4};
+                auto columns = edges ? std::vector<UINT32>{0, width / 2, width - 1}
+                                     : std::vector<UINT32>{width / 4, width * 3 / 4};
+                for (auto y : rows) for (auto x : columns)
                     matches &= std::abs(int(pixels[ptrdiff_t(y) * stride + x]) - reference[size_t(y) * width + x]) < 12;
                 if (twoDimensional) plane->Unlock2D();
                 else buffer->Unlock();
-                require(matches, "Encoded portrait pixels do not match the upright crop.");
+                require(matches, "Encoded camera pixels do not match the expected image.");
             }
             require(std::abs(t - int64_t(count) * 10000000 / 30) < 400,
                     "Full-resolution output must be continuous 30 fps CFR from zero.");
@@ -306,6 +310,28 @@ int wmain(int argc, wchar_t **argv) {
             }
             movie.finish();
             inspectMovie(path, size.first, size.second, audio);
+        }
+        {
+            Drawing drawing;
+            Frame camera(320, 180);
+            for (size_t i = 0; i < camera.bgra.size(); i += 4) {
+                camera.bgra[i] = 70; camera.bgra[i + 1] = 100;
+                camera.bgra[i + 2] = 150; camera.bgra[i + 3] = 255;
+            }
+            auto expected = composeFullScreen(640, 480, &camera, {}, true);
+            Frames scene;
+            scene.put(Frame(expected));
+            Recorder recorder;
+            const auto path = directory / L"borderless-stage.mp4";
+            recorder.start({SourceKind::Stage, nullptr, GetDesktopWindow(), {}, L"Borderless webcam"},
+                           &scene, false, path);
+            for (int i = 0; i < 250 && recorder.state().phase == Phase::Starting; ++i) Sleep(20);
+            require(recorder.state().phase == Phase::Recording, recorder.state().error.c_str());
+            Sleep(180);
+            recorder.stop();
+            require(recorder.state().error.empty(), recorder.state().error.c_str());
+            inspectMovie(path, 640, 480, false, &expected, true);
+            std::cout << "PASS: saved borderless MP4 contains camera pixels at every edge and corner.\n";
         }
         require(RegisterHotKey(nullptr, 11, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'R') != FALSE,
                 "Cannot register native shortcut.");

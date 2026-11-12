@@ -64,6 +64,35 @@ CameraOverlay App::windowCameraSettings() const {
     overlay.crop = crop_;
     return overlay;
 }
+CameraOverlay App::recordingCameraSettings() const {
+    if (source_.kind == SourceKind::Window) return windowCameraSettings();
+    CameraOverlay overlay;
+    if (!desktopSource(source_.kind) || !cameraVisible_ || !IsWindowVisible(overlay_)) return overlay;
+    // Showing a camera during a recording may still be starting its device.
+    // Keep recording the desktop until the first real camera frame arrives.
+    if (!camera_.frames.get()) return overlay;
+    RECT bounds{}, intersection{};
+    GetWindowRect(overlay_, &bounds);
+    if (!IntersectRect(&intersection, &bounds, &source_.area)) return overlay;
+    overlay.enabled = true;
+    overlay.shape = shape_;
+    overlay.mirror = mirrored_;
+    overlay.crop = crop_;
+    overlay.absolute = true;
+    overlay.left = bounds.left + ShadowMargin - source_.area.left;
+    overlay.top = bounds.top + ShadowMargin - source_.area.top;
+    overlay.width = rectWidth(bounds) - 2 * ShadowMargin;
+    overlay.height = rectHeight(bounds) - 2 * ShadowMargin;
+    return overlay;
+}
+void App::excludeDesktopCamera(bool exclude) {
+    if (desktopCameraExcluded_ == exclude) return;
+    if (!SetWindowDisplayAffinity(overlay_, exclude ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE))
+        throw std::runtime_error("Cannot separate the camera preview from screen capture.");
+    desktopCameraExcluded_ = exclude;
+    // Ensure capture cannot start with a stale, already-rendered webcam tile.
+    DwmFlush();
+}
 void App::syncWindowCamera() {
     if (source_.kind == SourceKind::Stage)
         return;
@@ -129,6 +158,7 @@ void App::moveWindowCamera(POINT imageOrigin) {
     recorder_.setCameraOverlay(windowCameraSettings());
 }
 void App::changeStageScale(double delta) {
+    if (stagePlain_) return;
     stageScale_ = std::clamp(stageScale_ + delta, StageMinimum, StageMaximum);
     saveSettings();
     InvalidateRect(stage_, nullptr, FALSE);
@@ -148,18 +178,24 @@ void App::cameraMenu(POINT point) {
     DestroyMenu(menu);
     if (id) command(id);
 }
-void App::toggleStage() {
+void App::toggleStage(bool plain) {
     if (cropping_ || !allowSourceChange()) return;
-    if (source_.kind == SourceKind::Stage) {
+    if (source_.kind == SourceKind::Stage && stagePlain_ == plain) {
         leaveStage();
     } else {
-        beforeStage_ = source_;
-        cameraBeforeStage_ = cameraVisible_;
+        if (source_.kind != SourceKind::Stage) {
+            beforeStage_ = source_;
+            cameraBeforeStage_ = cameraVisible_;
+        }
         if (!camera_.mode.pixels() && !preview_) selectCamera(cameraID_);
         MONITORINFO info{sizeof(info)};
         HMONITOR monitor = source_.monitor ? source_.monitor : MonitorFromWindow(overlay_, MONITOR_DEFAULTTONEAREST);
         if (!GetMonitorInfoW(monitor, &info)) return;
-        source_ = {SourceKind::Stage, monitor, stage_, info.rcMonitor, L"Camera stage"};
+        stagePlain_ = plain;
+        source_ = {SourceKind::Stage, monitor, stage_, info.rcMonitor,
+                   plain ? L"Full-screen webcam (no frame/background)" : L"Camera stage"};
+        SetWindowTextW(stage_, (L"YouCam — " + source_.name).c_str());
+        terrain_ = {};
         terrainTick_ = -1;
         stageFrames_.clear();
         ShowWindow(overlay_, SW_HIDE);
@@ -193,12 +229,19 @@ void App::paintStage(HDC dc) {
     GetClientRect(stage_, &bounds);
     int width = rectWidth(bounds), height = rectHeight(bounds);
     if (width <= 0 || height <= 0) return;
+    auto frame = cameraFrame();
+    if (stagePlain_) {
+        auto image = composeFullScreen(width, height, frame.get(), crop_, mirrored_,
+                                       cameraError_.empty() ? L"Starting camera…" : wide(cameraError_));
+        blitFrame(dc, image);
+        stageFrames_.put(std::move(image));
+        return;
+    }
     int64_t tick = clock100ns() / 1000000; // Terrain at 10 fps; live camera at 30 fps.
     if (tick != terrainTick_ || terrain_.width != uint32_t(width) || terrain_.height != uint32_t(height)) {
         terrain_ = topography(width, height, tick * .1);
         terrainTick_ = tick;
     }
-    auto frame = cameraFrame();
     auto image = composeStage(terrain_, frame.get(), crop_, mirrored_, stageScale_,
                                cameraError_.empty() ? L"Starting camera…" : wide(cameraError_));
     blitFrame(dc, image);

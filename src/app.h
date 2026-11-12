@@ -16,10 +16,12 @@ class App {
     HWND status_ = nullptr, details_ = nullptr, notice_ = nullptr, record_ = nullptr, pause_ = nullptr,
          gain_ = nullptr, meter_ = nullptr;
     HWND sourceButton_ = nullptr;
+    HWND systemAudioButton_ = nullptr;
     HWND cameraButton_ = nullptr, stage_ = nullptr, cropEditor_ = nullptr;
     NOTIFYICONDATAW tray_{};
     Camera camera_;
     Microphone microphone_;
+    Microphone systemAudioCapture_;
     Recorder recorder_;
     std::vector<Device> cameras_, microphones_;
     std::vector<Monitor> monitors_;
@@ -31,6 +33,7 @@ class App {
     int shape_ = 0;
     bool mirrored_ = true, cameraVisible_ = true, micRunning_ = false, closing_ = false;
     bool picking_ = false, dragging_ = false;
+    bool systemAudio_ = false, systemAudioRunning_ = false;
     POINT dragStart_{};
     RECT dragRect_{}, selection_{}, selectionBounds_{};
     int dragCorner_ = -1;
@@ -49,8 +52,10 @@ class App {
     Crop cropDragStart_;
     RECT cropImage_{};
     double stageScale_ = .68;
+    bool stagePlain_ = false;
     CameraOverlay windowCamera_{true};
     bool windowCameraAttached_ = false;
+    bool desktopCameraExcluded_ = false;
     RECT floatingCameraRect_{}, windowPreviewRect_{};
     Source beforeStage_;
     bool cameraBeforeStage_ = true;
@@ -79,12 +84,14 @@ class App {
     void resizeCamera(int width);
     void paintCamera(HDC);
     void renderCamera();
-    void toggleStage();
+    void toggleStage(bool plain);
     void leaveStage();
     void paintStage(HDC);
     void changeStageScale(double delta);
     bool windowCameraActive() const;
     CameraOverlay windowCameraSettings() const;
+    CameraOverlay recordingCameraSettings() const;
+    void excludeDesktopCamera(bool);
     void syncWindowCamera();
     void moveWindowCamera(POINT imageOrigin);
     void beginCrop();

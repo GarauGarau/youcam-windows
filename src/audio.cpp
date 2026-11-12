@@ -35,7 +35,7 @@ std::vector<Device> Microphone::devices() {
     }
     return result;
 }
-void Microphone::start(const std::wstring &id) {
+void Microphone::start(const std::wstring &id, bool loopback, bool stereo) {
     shutdown();
     {
         std::lock_guard lock(mutex_);
@@ -46,9 +46,9 @@ void Microphone::start(const std::wstring &id) {
     stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!stopEvent_)
         throw std::runtime_error("Cannot create microphone event.");
-    thread_ = std::thread([this, id] { read(id); });
+    thread_ = std::thread([this, id, loopback, stereo] { read(id, loopback, stereo); });
 }
-void Microphone::read(std::wstring id) {
+void Microphone::read(std::wstring id, bool loopback, bool stereo) {
     HANDLE available = nullptr;
     try {
         Apartment apartment;
@@ -57,18 +57,19 @@ void Microphone::read(std::wstring id) {
               "Create audio enumerator");
         ComPtr<IMMDevice> device;
         if (id.empty())
-            check(enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, &device),
-                  "Open default microphone");
+            check(enumerator->GetDefaultAudioEndpoint(loopback ? eRender : eCapture,
+                                                      loopback ? eConsole : eCommunications, &device),
+                  loopback ? "Open default PC audio output" : "Open default microphone");
         else
             check(enumerator->GetDevice(id.c_str(), &device), "Open selected microphone");
         ComPtr<IAudioClient> client;
-        check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client), "Activate microphone");
+        check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client), "Activate audio capture");
         // RAW bypasses optional Windows speech processing (AEC, AGC, denoising).
         // Unsupported endpoints retain their normal shared mode; never take
         // exclusive ownership or change the user's global device settings.
         ComPtr<IAudioClient2> client2;
         bool raw = false;
-        if (SUCCEEDED(client.As(&client2))) {
+        if (!loopback && SUCCEEDED(client.As(&client2))) {
             AudioClientProperties properties{sizeof(AudioClientProperties), FALSE,
                                               AudioCategory_Media, AUDCLNT_STREAMOPTIONS_RAW};
             raw = SUCCEEDED(client2->SetClientProperties(&properties));
@@ -80,6 +81,8 @@ void Microphone::read(std::wstring id) {
         WAVEFORMATEX *allocated = nullptr;
         check(client->GetMixFormat(&allocated), "Read native microphone format");
         std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)> owner(allocated, CoTaskMemFree);
+        WAVEFORMATEX converted{WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000 * 8, 8, 32, 0};
+        if (stereo) allocated = &converted;
         const auto &format = *allocated;
         GUID subtype = format.wFormatTag == WAVE_FORMAT_IEEE_FLOAT ? KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
                                                                  : KSDATAFORMAT_SUBTYPE_PCM;
@@ -97,8 +100,11 @@ void Microphone::read(std::wstring id) {
             !format.nChannels || !format.nSamplesPerSec ||
             format.nBlockAlign != format.nChannels * format.wBitsPerSample / 8)
             throw std::runtime_error("Unsupported native microphone format.");
-        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                  1000000, 0, allocated, nullptr), "Open native microphone stream");
+        DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        if (loopback) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+        if (stereo) flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags,
+                                  1000000, 0, allocated, nullptr), "Open audio capture stream");
         available = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!available)
             throw std::runtime_error("Cannot create audio buffer event.");

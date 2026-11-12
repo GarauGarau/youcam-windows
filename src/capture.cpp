@@ -128,6 +128,14 @@ struct DesktopCapture::State {
                                                     sizeof(visible))) &&
                     rectWidth(visible) == content.Width && rectHeight(visible) == content.Height)
                     bounds = visible;
+                // Window geometry can advance before its queued capture surface.
+                // Do not combine the new client rect with an old-size image:
+                // falling back to the whole surface would encode window borders
+                // and letterboxing for a frame during resize.
+                if (rectWidth(bounds) != content.Width || rectHeight(bounds) != content.Height) {
+                    captured.Close();
+                    return;
+                }
                 RECT client{};
                 GetClientRect(source.window, &client);
                 POINT origin{};
@@ -137,6 +145,10 @@ struct DesktopCapture::State {
                 if (desired.left >= 0 && desired.top >= 0 && desired.right <= crop.right &&
                     desired.bottom <= crop.bottom && client.right > 0 && client.bottom > 0)
                     crop = desired;
+                else {
+                    captured.Close();
+                    return;
+                }
             }
             Frame image(uint32_t(rectWidth(crop)), uint32_t(rectHeight(crop)));
             image.capturedAt = captured.SystemRelativeTime().count();
