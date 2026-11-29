@@ -18,6 +18,12 @@ void WaveMaster::write(const void *data, size_t bytes) {
     if (bytes > MAXDWORD || !WriteFile(file_, data, DWORD(bytes), &written, nullptr) || written != bytes)
         throw std::runtime_error("Cannot write lossless WAV. Check free disk space.");
 }
+void WaveMaster::writeSamples(std::span<const float> samples) {
+    write(samples.data(), samples.size_bytes());
+    const auto first = frames_;
+    frames_ += samples.size() / format_.channels;
+    if (sink_) sink_(samples, first);
+}
 void WaveMaster::seek(uint64_t offset) {
     LARGE_INTEGER location;
     location.QuadPart = LONGLONG(offset);
@@ -55,13 +61,14 @@ void WaveMaster::header() {
     seek(0);
     write(h.data(), h.size());
 }
-void WaveMaster::open(const std::filesystem::path &path, AudioFormat format) {
+void WaveMaster::open(const std::filesystem::path &path, AudioFormat format, SampleSink sink) {
     finish();
     if (!format.channels || format.channels > 32 || !format.rate || format.rate > 384000)
         throw std::runtime_error("Invalid microphone format for WAV.");
     format_ = format;
     frames_ = 0;
     lastFrame_.clear();
+    sink_ = std::move(sink);
     file_ = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
                         FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file_ == INVALID_HANDLE_VALUE)
@@ -81,8 +88,7 @@ void WaveMaster::silence(uint64_t frames) {
     std::vector<float> zeros(size_t(std::max(1u, format_.rate / 10)) * format_.channels, 0);
     while (frames) {
         auto count = std::min<uint64_t>(frames, zeros.size() / format_.channels);
-        write(zeros.data(), size_t(count) * format_.channels * 4);
-        frames_ += count;
+        writeSamples(std::span(zeros).first(size_t(count) * format_.channels));
         frames -= count;
     }
 }
@@ -108,17 +114,15 @@ void WaveMaster::append(const std::vector<float> &samples, int64_t timestamp) {
                     bridge[size_t(i) * format_.channels + channel] = float(
                         lastFrame_[channel] + (double(samples[channel]) - lastFrame_[channel]) * fraction);
             }
-            write(bridge.data(), bridge.size() * sizeof(float));
-            frames_ += gap;
+            writeSamples(bridge);
         } else silence(gap);
     }
     const auto skip = std::min<uint64_t>(frames_ - start, samples.size() / format_.channels);
-    const auto count = samples.size() - size_t(skip) * format_.channels;
-    if (count) {
-        write(samples.data() + size_t(skip) * format_.channels, count * 4);
+    auto remaining = std::span(samples).subspan(size_t(skip) * format_.channels);
+    if (!remaining.empty()) {
+        writeSamples(remaining);
         lastFrame_.assign(samples.end() - format_.channels, samples.end());
     }
-    frames_ += count / format_.channels;
 }
 void WaveMaster::finish(int64_t duration) {
     if (file_ == INVALID_HANDLE_VALUE) return;

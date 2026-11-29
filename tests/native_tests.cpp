@@ -201,13 +201,21 @@ LRESULT CALLBACK fixtureProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             EndPaint(h, &ps);
             return 0;
         }
-        RECT half = r;
-        half.right = r.right / 2;
-        HBRUSH red = CreateSolidBrush(RGB(255, 0, 0)), blue = CreateSolidBrush(RGB(0, 0, 255));
-        FillRect(dc, &r, blue);
-        FillRect(dc, &half, red);
-        DeleteObject(red);
-        DeleteObject(blue);
+        // Publish both halves together. WGC can capture between two GDI fills
+        // and legitimately return an all-blue image from a half-painted fixture.
+        static Frame pattern;
+        if (r.right > 0 && r.bottom > 0) {
+            if (pattern.width != UINT(r.right) || pattern.height != UINT(r.bottom)) {
+                pattern = Frame(r.right, r.bottom);
+                for (uint32_t y = 0; y < pattern.height; ++y)
+                    for (uint32_t x = 0; x < pattern.width; ++x) {
+                        auto pixel = &pattern.bgra[(size_t(y) * pattern.width + x) * 4];
+                        pixel[x < pattern.width / 2 ? 2 : 0] = 255;
+                        pixel[3] = 255;
+                    }
+            }
+            blitFrame(dc, pattern);
+        }
         EndPaint(h, &ps);
         return 0;
     }

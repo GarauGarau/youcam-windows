@@ -208,6 +208,7 @@ void Camera::read() {
                     std::memcpy(&frame.bgra[size_t(y) * mode.width * 4], top + ptrdiff_t(y) * stride,
                                 size_t(mode.width) * 4);
         };
+        CaptureClock captureClock;
         int64_t lastCapture = 0;
         CaptureBuffers buffers;
         while (!stop_) {
@@ -243,18 +244,16 @@ void Camera::read() {
             }
             if (!sample)
                 continue;
+            const auto now = clock100ns();
+            const auto deviceTime = int64_t(MFGetAttributeUINT64(sample.Get(), MFSampleExtension_DeviceTimestamp, 0));
+            const auto captured = captureClock.resolve(deviceTime, timestamp, now, now);
+            if (captured <= lastCapture) continue;
+            deviceTimestamps = captured == deviceTime;
+            lastCapture = captured;
             ComPtr<IMFMediaBuffer> buffer;
             check(sample->ConvertToContiguousBuffer(&buffer), "Read camera pixels");
             auto frame = buffers.acquire(mode.width, mode.height);
-            UINT64 deviceTime = 0;
-            const auto now = clock100ns();
-            // Drivers occasionally return stream-relative or stale timestamps.
-            // Only use a device timestamp on the same QPC timeline as WASAPI.
-            const bool validTime = SUCCEEDED(sample->GetUINT64(MFSampleExtension_DeviceTimestamp, &deviceTime)) &&
-                                   deviceTime > UINT64(lastCapture) && deviceTime <= UINT64(now) &&
-                                   now - int64_t(deviceTime) < 30000000;
-            deviceTimestamps = validTime;
-            frame->capturedAt = lastCapture = validTime ? int64_t(deviceTime) : now;
+            frame->capturedAt = captured;
             ComPtr<IMF2DBuffer> twoDimensional;
             BYTE *pixels = nullptr;
             LONG stride = defaultStride;

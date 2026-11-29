@@ -289,6 +289,28 @@ inline std::vector<uint8_t> toNV12(const Frame &frame) {
     toNV12(frame, output);
     return output;
 }
+// Relate a device's stream position to system QPC. A temporarily missing
+// driver timestamp must not move subsequent samples to their delivery time.
+class CaptureClock {
+    int64_t anchorQpc_ = 0, anchorPosition_ = -1;
+  public:
+    int64_t resolve(int64_t deviceQpc, int64_t position, int64_t now, int64_t fallback) {
+        constexpr int64_t maxAge = 30000000;
+        if (deviceQpc > anchorQpc_ && deviceQpc <= now && now - deviceQpc < maxAge) {
+            anchorQpc_ = deviceQpc;
+            anchorPosition_ = position;
+            return deviceQpc;
+        }
+        if (anchorPosition_ >= 0 && position > anchorPosition_) {
+            const auto advance = position - anchorPosition_;
+            if (now >= anchorQpc_ && advance <= now - anchorQpc_) {
+                const auto estimated = anchorQpc_ + advance;
+                if (now - estimated < maxAge) return estimated;
+            }
+        }
+        return fallback;
+    }
+};
 inline int64_t nearestVideoTick(int64_t time) { return (time * 30 + 5000000) / 10000000; }
 class CameraFrameClock {
     int64_t lastTime_ = -1, lastTick_ = 0;
@@ -308,32 +330,45 @@ class CameraFrameClock {
     }
 };
 class Timeline {
-    int64_t start_ = 0, pausedAt_ = 0, excluded_ = 0;
-    bool paused_ = false;
-
+  public:
+    // Both capture pipelines can deliver a frame after Pause, Resume or Stop.
+    static constexpr int64_t deliveryWindow = 2500000;
+    struct Segment {
+        int64_t begin = 0, end = INT64_MAX, offset = 0;
+        int64_t time(int64_t qpc) const { return offset + (std::clamp(qpc, begin, end) - begin); }
+    };
+  private:
+    Segment current_;
+    std::vector<Segment> recent_;
   public:
     void start(int64_t now) {
-        start_ = now;
-        pausedAt_ = excluded_ = 0;
-        paused_ = false;
+        current_ = {now, INT64_MAX, 0};
+        recent_.clear();
     }
     void pause(int64_t now) {
-        if (!paused_) {
-            paused_ = true;
-            pausedAt_ = now;
-        }
+        if (!paused()) current_.end = now;
     }
     void resume(int64_t now) {
-        if (paused_) {
-            excluded_ += now - pausedAt_;
-            paused_ = false;
-        }
+        if (!paused()) return;
+        recent_.push_back(current_);
+        std::erase_if(recent_, [now](const Segment &s) { return s.end < now - deliveryWindow; });
+        current_ = {now, INT64_MAX, current_.time(now)};
     }
-    int64_t time(int64_t now) const {
-        return std::max<int64_t>(0, (paused_ ? pausedAt_ : now) - start_ - excluded_);
+    bool paused() const { return current_.end != INT64_MAX; }
+    bool drained(int64_t now) const { return paused() && now - current_.end >= deliveryWindow; }
+    int64_t time(int64_t qpc) const {
+        if (qpc >= current_.begin) return current_.time(qpc);
+        for (auto it = recent_.rbegin(); it != recent_.rend(); ++it)
+            if (qpc >= it->begin) return it->time(qpc);
+        return recent_.empty() ? current_.offset : recent_.front().offset;
     }
-    bool paused() const {
-        return paused_;
+    // Visit the active pieces of [begin, end) in capture order. A single
+    // hardware audio packet can span both sides of a short pause.
+    template<class F> void during(int64_t begin, int64_t end, F visit) const {
+        if (begin < current_.begin)
+            for (const auto &s : recent_)
+                if (begin < s.end && end > s.begin) visit(s);
+        if (begin < current_.end && end > current_.begin) visit(current_);
     }
 };
 } // namespace youcam

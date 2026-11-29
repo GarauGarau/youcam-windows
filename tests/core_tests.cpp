@@ -123,6 +123,16 @@ int main() {
         fromNV12(roundTrip, neutralWhite.data(), 4, true);
         require(roundTrip.bgra[0] >= 254 && roundTrip.bgra[1] >= 254 && roundTrip.bgra[2] >= 254,
                 "Camera conversion must preserve white without a color cast.");
+        CaptureClock capture;
+        constexpr int64_t start = 90000000;
+        require(capture.resolve(100, 0, start, start) == start, "Unrelated timestamp accepted as QPC.");
+        require(capture.resolve(start, 0, start + 900000, 0) == start, "Device capture time was lost.");
+        require(capture.resolve(0, 333333, start + 1233333, 0) == start + 333333,
+                "Missing driver time must use the stream position despite delivery latency.");
+        require(capture.resolve(start + 666666, 666666, start + 1566666, 0) == start + 666666,
+                "Device timestamps must recover after a late packet.");
+        require(capture.resolve(start, 0, start + 2000000, 123) == 123,
+                "A reset stream position cannot be extrapolated.");
         CameraFrameClock cadence;
         auto firstTick = cadence.tick(164000);
         for (int i = 1; i <= 180; ++i) {
@@ -138,6 +148,13 @@ int main() {
         require(time.time(800) == 300, "Pause must freeze movie time.");
         time.resume(900);
         require(time.time(1100) == 500, "Paused time must not enter the movie.");
+        std::vector<int64_t> active;
+        time.during(300, 1050, [&](const Timeline::Segment &s) {
+            active.push_back(s.time(std::max<int64_t>(300, s.begin)));
+            active.push_back(s.time(std::min<int64_t>(1050, s.end)));
+        });
+        require(active == std::vector<int64_t>{200, 300, 300, 450},
+                "An in-flight packet spanning Pause and Resume must retain both active pieces.");
         time.pause(1200);
         time.resume(1600);
         require(time.time(1800) == 800, "Multiple pauses must preserve a continuous timeline.");

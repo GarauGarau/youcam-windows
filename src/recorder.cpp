@@ -4,7 +4,6 @@
 #include <codecapi.h>
 #include <dxgi.h>
 #include <cstring>
-#include <iomanip>
 #include <optional>
 
 namespace youcam {
@@ -52,8 +51,8 @@ template <typename T> class VideoChanges {
         if (changes_.empty()) {
             changes_.emplace_back(0, value);
         } else if (changes_.back().second != value) {
-            if (tick <= changes_.back().first) changes_.back().second = value;
-            else changes_.emplace_back(tick, value);
+            if (tick == changes_.back().first) changes_.back().second = value;
+            else if (tick > changes_.back().first) changes_.emplace_back(tick, value);
         }
     }
     T at(int64_t tick) {
@@ -86,33 +85,39 @@ class RecordingVideo {
         : source_(source), width_(width), height_(height), turns_(turns), primaryIsCamera_(primaryIsCamera) {}
 
     void receive(Movie &movie, const Picture &frame, const Picture &webcam, const CameraOverlay &overlay,
-                 const Timeline &timeline, int64_t activeSince, int64_t elapsed) {
-        auto captureTime = [&](const Picture &image) {
-            return image->capturedAt ? timeline.time(std::max(image->capturedAt, activeSince)) : elapsed;
+                 const Timeline &timeline, int64_t elapsed) {
+        auto captureTick = [&](const Picture &image, bool camera) -> std::optional<int64_t> {
+            if (!image) return {};
+            auto qpc = image->capturedAt;
+            std::optional<int64_t> tick;
+            if (qpc) timeline.during(qpc, qpc + 1, [&](const Timeline::Segment &s) {
+                tick = camera ? cameraClock_.tick(s.time(qpc)) : nearestVideoTick(s.time(qpc));
+            });
+            // A static desktop is still the starting image when capture resumes.
+            if (!tick && !timeline.paused() && (!qpc || !camera))
+                tick = nearestVideoTick(qpc ? timeline.time(qpc) : elapsed);
+            return tick;
         };
-        if (primaryIsCamera_ && frame->capturedAt && frame->capturedAt < activeSince) return;
-        const auto primaryTime = captureTime(frame);
-        const auto primaryTick = primaryIsCamera_ && frame->capturedAt ? cameraClock_.tick(primaryTime)
-                                                                       : nearestVideoTick(primaryTime);
-        primary_.put(primaryTick, frame);
-        overlays_.put(nearestVideoTick(elapsed), overlay);
-        const bool freshWebcam = webcam && (!webcam->capturedAt || webcam->capturedAt >= activeSince);
-        int64_t webcamTick = 0;
-        if (freshWebcam) {
-            const auto time = captureTime(webcam);
-            webcamTick = webcam->capturedAt ? cameraClock_.tick(time) : nearestVideoTick(time);
-            cameras_.put(webcamTick, webcam);
-        }
+        const auto primaryTick = captureTick(frame, primaryIsCamera_);
+        const auto webcamTick = captureTick(webcam, true);
+        if (primaryTick) primary_.put(*primaryTick, frame);
+        if (webcamTick) cameras_.put(*webcamTick, webcam);
+        if (!timeline.paused()) overlays_.put(nearestVideoTick(elapsed), overlay);
 
         // Commit through the latest camera capture, allowing in-flight frames
         // and intervening desktop updates to land at their capture time. A
         // stationary source must still feed the encoder during the recording.
-        const auto ready = std::max(overlay.enabled ? webcamTick : primaryTick, nearestVideoTick(elapsed - 2500000));
+        const auto ready = std::max((overlay.enabled ? webcamTick : primaryTick).value_or(0),
+                                    nearestVideoTick(elapsed - Timeline::deliveryWindow));
         // Bound desktop history even at 8K with a delayed webcam.
         const size_t limit = std::clamp<size_t>((96u << 20) / frame->bgra.size(), 2, 10);
         encode(movie, std::min(nearestVideoTick(elapsed), std::max(ready, primary_.releaseBefore(limit))));
     }
-    void finish(Movie &movie, int64_t elapsed) { encode(movie, std::max<int64_t>(1, nearestVideoTick(elapsed))); }
+    void finish(Movie &movie, int64_t elapsed) {
+        // Include the frame containing Stop so the WAV and AAC keep the last
+        // captured syllable even if it ends in the first half of a video frame.
+        encode(movie, std::max<int64_t>(1, (elapsed * 30 + 9999999) / 10000000));
+    }
 
   private:
     void encode(Movie &movie, int64_t end) {
@@ -201,8 +206,6 @@ void Movie::open(IMFByteStream *file, uint32_t width, uint32_t height, bool audi
     codec = hevc ? L"HEVC" : hardware ? L"H.264" : L"H.264 (software)";
     width_ = width;
     height_ = height;
-    audioEnabled_ = audio;
-    audioStarted_ = false;
     videoFrames_ = 0;
 }
 void Movie::start(const std::filesystem::path &path, uint32_t width, uint32_t height, bool audio, AudioFormat format) {
@@ -210,7 +213,13 @@ void Movie::start(const std::filesystem::path &path, uint32_t width, uint32_t he
     videoPath_.clear();
     masterPath_.clear();
     if (audio) {
-        master_.open(wavePath(path), format);
+        // The WAV and AAC encoder consume the same aligned PCM, including any
+        // startup silence, clock corrections and padding to the last video frame.
+        master_.open(wavePath(path), format, [this, format](std::span<const float> pcm, uint64_t first) {
+            auto time = int64_t(first * 10000000 / format.rate);
+            auto end = int64_t((first + pcm.size() / format.channels) * 10000000 / format.rate);
+            sample(audio_, pcm.data(), pcm.size_bytes(), time, end - time);
+        });
         masterPath_ = wavePath(path);
     }
     std::string error;
@@ -285,30 +294,6 @@ void Movie::writeVideoUntil(int64_t endFrame, const Frame *changed) {
         sample(video_, videoBuffer_.data(), videoBuffer_.size(), time, next - time);
         ++videoFrames_;
     }
-}
-void Movie::audio(const std::vector<float> &samples, int64_t timestamp) {
-    if (!audioEnabled_ || samples.empty())
-        return;
-    master_.append(samples, timestamp);
-    const auto rate = audioFormat_.rate;
-    const auto channels = audioFormat_.channels;
-    if (!audioStarted_) {
-        // Microphone startup can lag video. Represent that real delay with
-        // silence, so editors see both tracks beginning at zero, without
-        // relying on an MP4 edit list or moving speech earlier.
-        const int64_t silenceSamples = std::max<int64_t>(0, timestamp * rate / 10000000);
-        std::vector<float> silence(size_t(std::max(1u, rate / 10)) * channels, 0);
-        for (int64_t written = 0; written < silenceSamples;) {
-            const auto count = std::min<int64_t>(int64_t(silence.size() / channels), silenceSamples - written);
-            const auto time = written * 10000000 / rate;
-            const auto end = (written + count) * 10000000 / rate;
-            sample(audio_, silence.data(), size_t(count) * channels * 4, time, end - time);
-            written += count;
-        }
-        audioStarted_ = true;
-    }
-    sample(audio_, samples.data(), samples.size() * 4, timestamp,
-           int64_t(samples.size() / channels) * 10000000 / rate);
 }
 void Movie::finish() {
     std::exception_ptr waveError;
@@ -402,8 +387,7 @@ void Recorder::resume() {
     std::lock_guard lock(mutex_);
     if (state_.phase != Phase::Paused)
         return;
-    activeSince_ = clock100ns();
-    timeline_.resume(activeSince_);
+    timeline_.resume(clock100ns());
     state_.phase = Phase::Recording;
     state_.notice.clear();
     controlChanged_.signal();
@@ -426,30 +410,32 @@ void Recorder::stop(const std::string &error) {
 }
 void Recorder::audio(std::vector<float> samples, int64_t timestamp, bool system) {
     std::lock_guard lock(mutex_);
-    if (state_.phase != Phase::Recording || stop_ || !audioEnabled_ ||
+    if (!audioEnabled_ || state_.phase == Phase::Idle || state_.phase == Phase::Starting ||
+        timeline_.drained(clock100ns()) ||
         (system ? !systemAudio_ : !microphoneAudio_))
         return;
     const auto rate = audioFormat_.rate;
     const auto channels = audioFormat_.channels;
-    if (samples.size() % channels) return;
-    // A packet straddling Start/Resume may contain samples from the pause.
-    if (timestamp < activeSince_) {
-        size_t trim = size_t(((activeSince_ - timestamp) * rate + 9999999) / 10000000) * channels;
-        if (trim >= samples.size())
-            return;
-        samples.erase(samples.begin(), samples.begin() + trim);
-        timestamp += int64_t(trim / channels) * 10000000 / rate;
-    }
-    queuedSamples_ += samples.size();
+    if (samples.empty() || samples.size() % channels) return;
+    const auto count = int64_t(samples.size() / channels);
+    const auto end = timestamp + (count * 10000000 + rate - 1) / rate;
+    auto sampleAt = [&](int64_t qpc) { return ((qpc - timestamp) * rate + 9999999) / 10000000; };
+    timeline_.during(timestamp, end, [&](const Timeline::Segment &s) {
+        const auto first = sampleAt(std::max(timestamp, s.begin));
+        const auto last = std::min(count, sampleAt(std::min(end, s.end)));
+        if (last <= first) return;
+        auto pcm = first == 0 && last == count ? std::move(samples)
+            : std::vector<float>(samples.begin() + first * channels, samples.begin() + last * channels);
+        queuedSamples_ += pcm.size();
+        audio_.push_back({std::move(pcm), s.time(timestamp + first * 10000000 / rate), system});
+    });
     if (queuedSamples_ > size_t(rate) * channels * 5) {
         state_.error = "The encoder cannot keep up with full-resolution recording.";
+        audioEnabled_ = false;
         stop_ = true;
         timeline_.pause(clock100ns());
-        controlChanged_.signal();
-        return;
     }
-    audio_.push_back({std::move(samples), timeline_.time(timestamp), system});
-    controlChanged_.signal();
+    if (!audio_.empty()) controlChanged_.signal();
 }
 void Recorder::run(Source source, Frames *camera, bool withAudio, std::filesystem::path path) {
     std::optional<Apartment> apartment;
@@ -458,6 +444,14 @@ void Recorder::run(Source source, Frames *camera, bool withAudio, std::filesyste
     std::optional<RecordingVideo> video;
     std::unique_ptr<Drawing> drawing;
     AudioMixBuffer mixer(microphoneAudio_);
+    auto writeMixUntil = [&](int64_t until) {
+        for (;;) {
+            auto time = mixer.timestamp();
+            auto samples = mixer.take(until);
+            if (samples.empty()) return;
+            movie.audio(samples, time);
+        }
+    };
     try {
         // The compositor runs on this worker, independently of preview visibility.
         apartment.emplace();
@@ -500,59 +494,46 @@ void Recorder::run(Source source, Frames *camera, bool withAudio, std::filesyste
             state_.width = width;
             state_.height = height;
             state_.codec = movie.codec;
-            activeSince_ = clock100ns();
-            timeline_.start(activeSince_);
+            timeline_.start(clock100ns());
             state_.phase = Phase::Recording;
         }
-        int64_t audioEnd = 0;
         HANDLE events[]{controlChanged_.handle(), frames->changedEvent(), camera ? camera->changedEvent() : nullptr};
         const DWORD eventCount = camera && camera != frames ? 3 : 2;
-        bool paused = false;
+        bool drained = false;
+        Timeline videoTimeline;
         while (true) {
             std::deque<AudioPacket> packets;
             bool stopping;
             CameraOverlay overlay;
-            int64_t elapsed;
-            Timeline videoTimeline;
-            int64_t activeSince;
+            int64_t elapsed, mixUntil;
             // Wake on actual publications and control/audio changes. The timeout
             // advances a static picture and checks hidden/closed windows.
-            if (WaitForMultipleObjects(paused ? 1 : eventCount, events, FALSE, paused ? 150 : 33) == WAIT_FAILED)
+            if (WaitForMultipleObjects(drained ? 1 : eventCount, events, FALSE, drained ? 150 : 33) == WAIT_FAILED)
                 throw std::runtime_error("Cannot wait for captured frames.");
             {
                 std::lock_guard lock(mutex_);
-                stopping = stop_;
-                paused = timeline_.paused();
-                elapsed = timeline_.time(clock100ns());
+                const auto now = clock100ns();
+                drained = timeline_.drained(now);
+                stopping = stop_ && drained;
+                elapsed = timeline_.time(now);
+                mixUntil = systemAudio_ ? timeline_.time(now - Timeline::deliveryWindow) / 100000 * 100000 : 0;
                 videoTimeline = timeline_;
-                activeSince = activeSince_;
                 overlay = cameraOverlay_;
                 packets.swap(audio_);
                 queuedSamples_ = 0;
             }
             for (auto &packet : packets) {
                 if (systemAudio_) mixer.append(packet.samples, packet.time, packet.system);
-                else {
-                    auto time = std::max(packet.time, audioEnd);
-                    movie.audio(packet.samples, time);
-                    audioEnd = time + int64_t(packet.samples.size() / audioFormat_.channels) * 10000000 / audioFormat_.rate;
-                }
+                else movie.audio(packet.samples, packet.time);
             }
             if (systemAudio_) {
-                // Allow 200 ms for independent WASAPI callbacks without shifting
-                // samples on the timeline. Silence is emitted if the PC is quiet.
-                const auto until = stopping || paused ? elapsed :
-                                   std::max<int64_t>(0, elapsed - 2000000) / 100000 * 100000;
-                for (;;) {
-                    const auto time = mixer.timestamp();
-                    auto mixed = mixer.take(until);
-                    if (mixed.empty()) break;
-                    movie.audio(mixed, time);
-                }
+                // Give both WASAPI clients time to deliver. A quiet output
+                // still contributes correctly timed silence.
+                writeMixUntil(drained ? elapsed : mixUntil);
             }
             if (stopping)
                 break;
-            if (windowSource(source.kind)) {
+            if (!videoTimeline.paused() && windowSource(source.kind)) {
                 if (!IsWindow(source.window))
                     throw std::runtime_error(
                         "The selected window was closed. Received frames have been saved.");
@@ -561,7 +542,7 @@ void Recorder::run(Source source, Frames *camera, bool withAudio, std::filesyste
                     continue;
                 }
             }
-            if (paused)
+            if (drained)
                 continue;
             auto frame = frames->get(cameraSource(source.kind) || directStage);
             if (!frame)
@@ -576,7 +557,7 @@ void Recorder::run(Source source, Frames *camera, bool withAudio, std::filesyste
                 if (!cameraFrame)
                     throw std::runtime_error("No live webcam frame is available for the recording.");
             }
-            video->receive(movie, frame, cameraFrame, overlay, videoTimeline, activeSince, elapsed);
+            video->receive(movie, frame, cameraFrame, overlay, videoTimeline, elapsed);
         }
     } catch (const std::exception &error) {
         std::lock_guard lock(mutex_);
@@ -591,19 +572,14 @@ void Recorder::run(Source source, Frames *camera, bool withAudio, std::filesyste
         timeline_.pause(clock100ns());
         state_.elapsed = timeline_.time(clock100ns());
         state_.phase = Phase::Saving;
+        audioEnabled_ = false;
     }
     if (capture) capture->stop();
     try {
         if (systemAudio_ && video) {
             // Also flush the short mixing buffer after device loss or a video
             // error; those paths can bypass the normal stopping iteration.
-            const auto until = state().elapsed;
-            for (;;) {
-                const auto time = mixer.timestamp();
-                auto mixed = mixer.take(until);
-                if (mixed.empty()) break;
-                movie.audio(mixed, time);
-            }
+            writeMixUntil(state().elapsed);
         }
     } catch (const std::exception &error) {
         std::lock_guard lock(mutex_);

@@ -10,8 +10,6 @@ class Movie {
     ComPtr<IMFSinkWriter> writer_;
     DWORD video_ = 0, audio_ = 0;
     uint32_t width_ = 0, height_ = 0;
-    bool audioEnabled_ = false;
-    bool audioStarted_ = false;
     int64_t videoFrames_ = 0;
     std::vector<uint8_t> videoBuffer_;
     AudioFormat audioFormat_;
@@ -27,7 +25,9 @@ class Movie {
     // Supply each source image's interval on the shared recording clock.
     // The writer resamples those intervals to a continuous 30 fps grid.
     void video(const Frame &, int64_t timestamp, int64_t duration);
-    void audio(const std::vector<float> &, int64_t timestamp);
+    void audio(const std::vector<float> &samples, int64_t timestamp) {
+        if (!samples.empty()) master_.append(samples, timestamp);
+    }
     void finish();
     void discardEmptyFiles();
 };
@@ -53,7 +53,6 @@ class Recorder {
     std::thread thread_;
     bool stop_ = false;
     Timeline timeline_;
-    int64_t activeSince_ = 0;
     RecordingState state_;
     CameraOverlay cameraOverlay_;
     uint64_t serial_ = 0;

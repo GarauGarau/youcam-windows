@@ -119,6 +119,7 @@ void Microphone::read(std::wstring id, bool loopback, bool stereo) {
             started_ = true;
         }
         ready_.notify_all();
+        CaptureClock captureClock;
         HANDLE events[] = {stopEvent_, available};
         while (WaitForMultipleObjects(2, events, FALSE, 1000) != WAIT_OBJECT_0) {
             UINT32 packet = 0;
@@ -130,6 +131,12 @@ void Microphone::read(std::wstring id, bool loopback, bool stereo) {
                 UINT64 position = 0, timestamp = 0;
                 check(capture->GetBuffer(&data, &count, &status, &position, &timestamp),
                       "Read microphone samples");
+                if (!count) break; // The endpoint can report an empty packet after polling.
+                const auto now = clock100ns();
+                const auto streamTime = position <= INT64_MAX / 10000000
+                    ? int64_t(position) * 10000000 / format.nSamplesPerSec : -1;
+                const auto captured = captureClock.resolve(status & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR ? 0 : int64_t(timestamp),
+                    streamTime, now, now - int64_t(count) * 10000000 / format.nSamplesPerSec);
                 std::vector<float> output(size_t(count) * format.nChannels, 0);
                 float maximum = 0;
                 double gain = std::pow(10.0, gainDB.load() / 20.0);
@@ -159,12 +166,10 @@ void Microphone::read(std::wstring id, bool loopback, bool stereo) {
                         output[i] = float(value);
                     }
                 }
-                capture->ReleaseBuffer(count);
+                check(capture->ReleaseBuffer(count), "Release microphone samples");
                 peak = maximum;
-                if ((status & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) || !timestamp)
-                    timestamp = clock100ns() - int64_t(count) * 10000000 / format.nSamplesPerSec;
                 if (samples)
-                    samples(std::move(output), int64_t(timestamp));
+                    samples(std::move(output), captured);
                 check(capture->GetNextPacketSize(&packet), "Poll microphone samples");
             }
         }

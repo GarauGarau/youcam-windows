@@ -151,7 +151,7 @@ struct AppTest {
                 }
                 if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
             }
-            require(previews > 1 && count == (state.elapsed * 30 + 5000000) / 10000000, "Incomplete live recording.");
+            require(previews > 1 && count == (state.elapsed * 30 + 9999999) / 10000000, "Incomplete live recording.");
             std::cout << narrow(device->name) << " | " << narrow(source.name) << " | " << state.width << 'x'
                       << state.height << " | displayed camera fps " << previews / seconds
                       << " | distinct camera fps encoded " << state.cameraFrames * 10000000.0 / state.elapsed << " | "

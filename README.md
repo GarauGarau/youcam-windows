@@ -89,11 +89,15 @@ In low light this can produce a darker image. Resolution and the 30 fps MP4
 format are preserved. On AMD display driver 32.0.22024.19001, YouCam skips the
 H.264 hardware encoder that crashed during recording and tries software H.264.
 
-The microphone-only WAV keeps captured samples unchanged. Sub-millisecond gaps caused by the
-microphone and system clocks are filled by interpolation between adjacent
-samples instead of inserting zero-sample clicks. Startup delays and missing
-packets of 1 ms or more remain timed silence. Native rate, channels, float32
-precision, pause timing and final duration are preserved.
+Version 2.1.4 uses the same sample timeline for MP4 audio and the WAV master.
+Microphone packets keep their capture times even when the device clock runs
+fast or slow. Overlapping samples are trimmed and sub-millisecond gaps are
+interpolated between adjacent samples. Startup delays and missing packets of
+1 ms or more produce timed silence. The microphone-only WAV retains the native
+sample rate, channels and float32 precision.
+Packets and pictures captured immediately before Pause or Stop can arrive up
+to 250 ms later and still land at the correct position. The final video frame
+covers the last recorded audio sample.
 
 ## Build
 
@@ -111,6 +115,13 @@ with all or part of the camera name. `build\Release\app_tests.exe --live-recordi
 measures displayed and encoded camera frames during screen, native-camera and
 borderless recordings. It also captures the borderless window in a second
 Windows Graphics Capture session, decodes the MP4s and removes the temporary files.
+
+`build\Release\sync_tests.exe --devices "OBSBOT" "DJI"` tests any connected
+camera and microphone matching those names. Append the desired duration in
+seconds for a longer run. It replaces the incoming picture
+and sound with markers on the devices' capture clocks and measures their offsets
+in the decoded MP4 and WAV before and after a pause. The temporary recordings
+contain only the markers.
 
 `audio_tests` checks lossless precision, channels, gain headroom, timing and AAC compatibility. `sync_tests` decodes both the MP4 and WAV to check synchronization, including pause/resume. Hardware checks are opt-in: `build\Release\microphone_check.exe` probes connected DJI inputs; add `--capture path.wav` to save a three-second local test. It never uploads audio.
 

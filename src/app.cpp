@@ -1,7 +1,6 @@
 #include "app.h"
 #include "resources.h"
 #include <windowsx.h>
-#include <iomanip>
 #include <dbt.h>
 
 namespace youcam {
