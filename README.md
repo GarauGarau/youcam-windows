@@ -81,6 +81,14 @@ physical preview position and original capture time. The visible preview is
 excluded from screen capture while recording, avoiding a second trip through
 the desktop compositor. Screen images also retain their capture timestamps.
 
+Version 2.1.3 drives the preview from arriving camera frames. Screen motion
+continues at the recording cadence between webcam frames. On cameras that
+support it, YouCam requests a constant frame rate while auto-exposure is active
+and restores the previous exposure-priority setting when the camera closes.
+In low light this can produce a darker image. Resolution and the 30 fps MP4
+format are preserved. On AMD display driver 32.0.22024.19001, YouCam skips the
+H.264 hardware encoder that crashed during recording and tries software H.264.
+
 The microphone-only WAV keeps captured samples unchanged. Sub-millisecond gaps caused by the
 microphone and system clocks are filled by interpolation between adjacent
 samples instead of inserting zero-sample clicks. Startup delays and missing
@@ -97,6 +105,12 @@ test.cmd
 ```
 
 Output: `build\Release\YouCam.exe`. Windows N may need the Media Feature Pack.
+
+For a local hardware cadence check, run `build\Release\camera_check.exe "OBSBOT"`
+with all or part of the camera name. `build\Release\app_tests.exe --live-recording "OBSBOT"`
+measures displayed and encoded camera frames during screen, native-camera and
+borderless recordings. It also captures the borderless window in a second
+Windows Graphics Capture session, decodes the MP4s and removes the temporary files.
 
 `audio_tests` checks lossless precision, channels, gain headroom, timing and AAC compatibility. `sync_tests` decodes both the MP4 and WAV to check synchronization, including pause/resume. Hardware checks are opt-in: `build\Release\microphone_check.exe` probes connected DJI inputs; add `--capture path.wav` to save a three-second local test. It never uploads audio.
 

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 #if defined(_M_X64) || defined(__SSE2__)
@@ -50,6 +51,7 @@ struct Frame {
 struct Crop {
     double left = 0, top = 0, right = 1, bottom = 1;
     bool full() const { return left == 0 && top == 0 && right == 1 && bottom == 1; }
+    bool operator==(const Crop &) const = default;
 };
 struct CameraOverlay {
     bool enabled = false;
@@ -62,6 +64,7 @@ struct CameraOverlay {
     // Signed coordinates allow the card to cross a monitor/region edge.
     bool absolute = false;
     int left = 0, top = 0, width = 0, height = 0;
+    bool operator==(const CameraOverlay &) const = default;
 };
 inline Crop validCrop(Crop c) {
     if (!std::isfinite(c.left) || !std::isfinite(c.top) || !std::isfinite(c.right) ||
@@ -217,8 +220,52 @@ inline void toNV12(const Frame &frame, std::vector<uint8_t> &output) {
     output.resize(size_t(w) * h * 3 / 2);
     auto limit = [](int v) { return uint8_t(std::clamp(v, 0, 255)); };
     // Limited-range BT.709, matching the media type passed to Media Foundation.
-    for (uint32_t y = 0; y < h; y += 2)
-        for (uint32_t x = 0; x < w; x += 2) {
+    for (uint32_t y = 0; y < h; y += 2) {
+        uint32_t x = 0;
+#if defined(_M_X64) || defined(__SSE2__)
+        auto pair = [](int low, int high) {
+            return _mm_set1_epi32(int(uint32_t(uint16_t(low)) | (uint32_t(uint16_t(high)) << 16)));
+        };
+        auto dot = [&](const __m128i br, const __m128i green, int b, int r, int g, int offset) {
+            auto sum = _mm_add_epi32(_mm_madd_epi16(br, pair(b, r)), _mm_madd_epi16(green, pair(g, 0)));
+            return _mm_srli_epi32(_mm_add_epi32(sum, _mm_set1_epi32(128 + offset * 256)), 8);
+        };
+        auto pairSums = [](__m128i a, __m128i b) {
+            auto sum = _mm_add_epi16(a, b);
+            return _mm_add_epi16(sum, _mm_shuffle_epi32(sum, _MM_SHUFFLE(2, 3, 0, 1)));
+        };
+        auto averages = [](__m128i a, __m128i b) {
+            // One 32-bit lane per horizontal pair, retaining both 16-bit channels.
+            auto pairs = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b),
+                                                         _MM_SHUFFLE(2, 0, 2, 0)));
+            return _mm_srli_epi16(_mm_add_epi16(pairs, _mm_set1_epi16(2)), 2);
+        };
+        for (; x + 8 <= w; x += 8) {
+            const size_t pos = size_t(y) * w + x;
+            __m128i brSums[2], greenSums[2];
+            for (int half = 0; half < 2; ++half) {
+                __m128i br[2], green[2];
+                for (int row = 0; row < 2; ++row) {
+                    const auto at = pos + size_t(row) * w + half * 4;
+                    auto px = _mm_loadu_si128(reinterpret_cast<const __m128i *>(frame.bgra.data() + at * 4));
+                    br[row] = _mm_and_si128(px, _mm_set1_epi32(0x00ff00ff));
+                    green[row] = _mm_and_si128(_mm_srli_epi32(px, 8), _mm_set1_epi32(255));
+                    auto yy = dot(br[row], green[row], 16, 47, 157, 16);
+                    auto words = _mm_packs_epi32(yy, yy);
+                    auto bytes = _mm_cvtsi128_si32(_mm_packus_epi16(words, words));
+                    std::memcpy(output.data() + at, &bytes, 4);
+                }
+                brSums[half] = pairSums(br[0], br[1]);
+                greenSums[half] = pairSums(green[0], green[1]);
+            }
+            auto br = averages(brSums[0], brSums[1]), green = averages(greenSums[0], greenSums[1]);
+            auto u = dot(br, green, 112, -26, -87, 128), v = dot(br, green, -10, 112, -102, 128);
+            auto uv = _mm_unpacklo_epi16(_mm_packs_epi32(u, u), _mm_packs_epi32(v, v));
+            auto destination = output.data() + size_t(w) * h + size_t(y / 2) * w + x;
+            _mm_storel_epi64(reinterpret_cast<__m128i *>(destination), _mm_packus_epi16(uv, uv));
+        }
+#endif
+        for (; x < w; x += 2) {
             int rs = 0, gs = 0, bs = 0;
             for (uint32_t dy = 0; dy < 2; ++dy)
                 for (uint32_t dx = 0; dx < 2; ++dx) {
@@ -235,12 +282,31 @@ inline void toNV12(const Frame &frame, std::vector<uint8_t> &output) {
             output[uv] = limit(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128);
             output[uv + 1] = limit(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
         }
+    }
 }
 inline std::vector<uint8_t> toNV12(const Frame &frame) {
     std::vector<uint8_t> output;
     toNV12(frame, output);
     return output;
 }
+inline int64_t nearestVideoTick(int64_t time) { return (time * 30 + 5000000) / 10000000; }
+class CameraFrameClock {
+    int64_t lastTime_ = -1, lastTick_ = 0;
+  public:
+    int64_t tick(int64_t captureTime) {
+        if (captureTime == lastTime_) return lastTick_;
+        auto index = nearestVideoTick(captureTime);
+        auto interval = captureTime - lastTime_;
+        // At 30 Hz a few ms of device jitter around a rounding boundary can
+        // otherwise duplicate one image and discard the next. Preserve cadence
+        // only within 3/4 of a frame of the absolute audio clock (no drift).
+        if (lastTime_ >= 0 && interval >= 240000 && interval <= 430000 &&
+            std::abs((lastTick_ + 1) * 10000000 - captureTime * 30) <= 7500000)
+            index = lastTick_ + 1;
+        lastTime_ = captureTime;
+        return lastTick_ = index;
+    }
+};
 class Timeline {
     int64_t start_ = 0, pausedAt_ = 0, excluded_ = 0;
     bool paused_ = false;

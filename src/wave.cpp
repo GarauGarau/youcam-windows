@@ -66,11 +66,19 @@ void WaveMaster::open(const std::filesystem::path &path, AudioFormat format) {
                         FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file_ == INVALID_HANDLE_VALUE)
         throw std::runtime_error("Cannot create lossless WAV (file exists or folder is not writable).");
-    header();
+    try {
+        header();
+    } catch (...) {
+        CloseHandle(file_);
+        file_ = INVALID_HANDLE_VALUE;
+        DeleteFileW(path.c_str());
+        throw;
+    }
 }
 void WaveMaster::silence(uint64_t frames) {
-    if (frames) lastFrame_.assign(format_.channels, 0);
-    std::vector<float> zeros(size_t(format_.rate / 10) * format_.channels, 0);
+    if (!frames) return;
+    lastFrame_.assign(format_.channels, 0);
+    std::vector<float> zeros(size_t(std::max(1u, format_.rate / 10)) * format_.channels, 0);
     while (frames) {
         auto count = std::min<uint64_t>(frames, zeros.size() / format_.channels);
         write(zeros.data(), size_t(count) * format_.channels * 4);

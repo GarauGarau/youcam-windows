@@ -19,7 +19,12 @@ class App {
     HWND systemAudioButton_ = nullptr;
     HWND cameraButton_ = nullptr, stage_ = nullptr, cropEditor_ = nullptr;
     NOTIFYICONDATAW tray_{};
+    std::atomic<bool> framePosted_{false};
     Camera camera_;
+    CameraLayer cameraLayer_;
+    std::weak_ptr<const Frame> displayedFrame_;
+    CameraOverlay displayedTile_;
+    std::wstring displayedMessage_;
     Microphone microphone_;
     Microphone systemAudioCapture_;
     Recorder recorder_;
@@ -65,7 +70,8 @@ class App {
     std::wstring setting(const wchar_t *, const wchar_t *fallback = L"");
     void saveSettings();
     void initialize();
-    void update();
+    void update(bool refreshControls = true);
+    void updatePanel(const RecordingState &);
     void error(const std::string &);
     void showPanel(bool show = true);
     void layoutPanel();
@@ -82,7 +88,8 @@ class App {
     void endSelection(bool accept);
     void showEditor();
     void resizeCamera(int width);
-    void paintCamera(HDC);
+    void fitCameraWindow(int width, double aspect);
+    void refreshPreview();
     void renderCamera();
     void toggleStage(bool plain);
     void leaveStage();

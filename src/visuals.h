@@ -3,6 +3,7 @@
 #include <gdiplus.h>
 namespace youcam {
 class Drawing {
+    Apartment apartment_;
     ULONG_PTR token_ = 0;
   public:
     Drawing();
@@ -23,5 +24,16 @@ RECT stageCard(int width, int height, double scale, const Frame *, Crop);
 RECT windowCameraRect(int width, int height, const CameraOverlay &);
 Frame composeWindow(const Frame &window, const Frame &camera, const CameraOverlay &);
 void blitFrame(HDC, const Frame &);
-void updateLayer(HWND, const Frame &);
+class CameraLayer {
+    HDC dc_ = nullptr;
+    HBITMAP bitmap_ = nullptr;
+    void *bits_ = nullptr;
+    SIZE size_{};
+  public:
+    CameraLayer() = default;
+    CameraLayer(const CameraLayer &) = delete;
+    CameraLayer &operator=(const CameraLayer &) = delete;
+    ~CameraLayer();
+    void present(HWND, const Frame &);
+};
 } // namespace youcam

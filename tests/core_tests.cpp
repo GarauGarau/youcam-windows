@@ -71,6 +71,23 @@ int main() {
         require(edge.x + edge.width <= 3840 && edge.y + edge.height <= 2160 && edge.width && edge.height,
                 "Edge crops must stay inside the image.");
         Frame black(4, 4);
+        // Compare vectorized 8-pixel groups (and the scalar tail) against
+        // independently converting each 2x2 chroma block.
+        Frame colors(18, 6);
+        for (size_t i = 0; i < colors.bgra.size(); ++i) colors.bgra[i] = uint8_t(i * 71 + i / 7);
+        auto packed = toNV12(colors);
+        for (uint32_t y = 0; y < colors.height; y += 2) for (uint32_t x = 0; x < colors.width; x += 2) {
+            Frame block(2, 2);
+            auto pos = size_t(y) * colors.width + x;
+            for (int row = 0; row < 2; ++row)
+                std::copy_n(colors.bgra.data() + (pos + row * colors.width) * 4, 8, block.bgra.data() + row * 8);
+            const auto expected = toNV12(block);
+            for (int row = 0; row < 2; ++row)
+                require(std::equal(expected.begin() + row * 2, expected.begin() + row * 2 + 2,
+                                   packed.begin() + pos + row * colors.width), "SIMD luma differs.");
+            const auto uv = size_t(colors.width) * colors.height + size_t(y / 2) * colors.width + x;
+            require(expected[4] == packed[uv] && expected[5] == packed[uv + 1], "SIMD chroma differs.");
+        }
         auto nv12 = toNV12(black);
         require(nv12.size() == 24 && nv12[0] == 16 && nv12[16] == 128, "NV12 limited-range black is wrong.");
         Frame white(4, 4);
@@ -106,6 +123,15 @@ int main() {
         fromNV12(roundTrip, neutralWhite.data(), 4, true);
         require(roundTrip.bgra[0] >= 254 && roundTrip.bgra[1] >= 254 && roundTrip.bgra[2] >= 254,
                 "Camera conversion must preserve white without a color cast.");
+        CameraFrameClock cadence;
+        auto firstTick = cadence.tick(164000);
+        for (int i = 1; i <= 180; ++i) {
+            // Alternate either side of a half-frame boundary without drift.
+            auto time = i * int64_t(10000000) / 30 + (i % 2 ? 185000 : 148000);
+            require(cadence.tick(time) == firstTick + i && cadence.tick(time) == firstTick + i,
+                    "Small camera jitter must not discard consecutive captures.");
+        }
+        require(cadence.tick(70000000) == 210, "A true camera gap must keep its capture timestamp.");
         Timeline time;
         time.start(100);
         time.pause(400);

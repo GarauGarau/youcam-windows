@@ -6,6 +6,7 @@ class Camera {
     ComPtr<IMFSourceReader> reader_;
     std::thread thread_;
     std::atomic<bool> stop_{true};
+    bool restoreExposurePriority_ = false;
     void read();
 
   public:
@@ -13,6 +14,8 @@ class Camera {
     VideoMode mode;
     std::wstring name;
     std::atomic<bool> deviceTimestamps{false};
+    // Set before starting capture. Called on the producer thread after publication.
+    std::function<void()> onFrame;
     ~Camera() {
         shutdown();
     }

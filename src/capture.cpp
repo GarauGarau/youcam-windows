@@ -48,6 +48,7 @@ std::vector<Window> windows() {
 struct DesktopCapture::State {
     Source source;
     std::shared_ptr<Frames> output;
+    CaptureBuffers buffers;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11Texture2D> staging;
@@ -92,22 +93,6 @@ struct DesktopCapture::State {
             check(access->GetInterface(IID_PPV_ARGS(&texture)), "Read capture texture");
             D3D11_TEXTURE2D_DESC description{};
             texture->GetDesc(&description);
-            if (staging) {
-                D3D11_TEXTURE2D_DESC allocated{};
-                staging->GetDesc(&allocated);
-                if (allocated.Width != description.Width || allocated.Height != description.Height)
-                    staging.Reset();
-            }
-            if (!staging) {
-                auto cpu = description;
-                cpu.Usage = D3D11_USAGE_STAGING;
-                cpu.BindFlags = 0;
-                cpu.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                cpu.MiscFlags = 0;
-                check(device->CreateTexture2D(&cpu, nullptr, &staging),
-                      "Allocate full-resolution capture buffer");
-            }
-            context->CopyResource(staging.Get(), texture.Get());
             RECT crop{0, 0, std::min<LONG>(content.Width, description.Width),
                       std::min<LONG>(content.Height, description.Height)};
             if (source.kind == SourceKind::Region) {
@@ -116,8 +101,8 @@ struct DesktopCapture::State {
                     throw std::runtime_error("The selected monitor was disconnected.");
                 crop = {source.area.left - info.rcMonitor.left, source.area.top - info.rcMonitor.top,
                         source.area.right - info.rcMonitor.left, source.area.bottom - info.rcMonitor.top};
-                if (crop.left < 0 || crop.top < 0 || crop.right > content.Width ||
-                    crop.bottom > content.Height)
+                if (crop.left < 0 || crop.top < 0 || crop.right > LONG(description.Width) ||
+                    crop.bottom > LONG(description.Height) || crop.right > content.Width || crop.bottom > content.Height)
                     throw std::runtime_error(
                         "The selected area no longer fits the display. Select it again.");
             } else if (windowSource(source.kind)) {
@@ -150,15 +135,30 @@ struct DesktopCapture::State {
                     return;
                 }
             }
-            Frame image(uint32_t(rectWidth(crop)), uint32_t(rectHeight(crop)));
-            image.capturedAt = captured.SystemRelativeTime().count();
+            const UINT w = UINT(rectWidth(crop)), h = UINT(rectHeight(crop));
+            D3D11_TEXTURE2D_DESC allocated{};
+            if (staging) staging->GetDesc(&allocated);
+            if (w != allocated.Width || h != allocated.Height || description.Format != allocated.Format) {
+                auto cpu = description;
+                cpu.Width = w;
+                cpu.Height = h;
+                cpu.Usage = D3D11_USAGE_STAGING;
+                cpu.BindFlags = 0;
+                cpu.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                cpu.MiscFlags = 0;
+                check(device->CreateTexture2D(&cpu, nullptr, staging.ReleaseAndGetAddressOf()),
+                      "Allocate capture readback buffer");
+            }
+            D3D11_BOX box{UINT(crop.left), UINT(crop.top), 0, UINT(crop.right), UINT(crop.bottom), 1};
+            context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture.Get(), 0, &box);
+            auto image = buffers.acquire(w, h);
+            image->capturedAt = captured.SystemRelativeTime().count();
             D3D11_MAPPED_SUBRESOURCE mapped{};
             check(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map capture pixels");
-            for (uint32_t y = 0; y < image.height; ++y)
-                std::memcpy(&image.bgra[size_t(y) * image.width * 4],
-                            static_cast<BYTE *>(mapped.pData) + size_t(y + crop.top) * mapped.RowPitch +
-                                size_t(crop.left) * 4,
-                            size_t(image.width) * 4);
+            for (uint32_t y = 0; y < h; ++y)
+                std::memcpy(&image->bgra[size_t(y) * w * 4],
+                            static_cast<BYTE *>(mapped.pData) + size_t(y) * mapped.RowPitch,
+                            size_t(w) * 4);
             context->Unmap(staging.Get(), 0);
             output->put(std::move(image));
             captured.Close();
@@ -214,6 +214,11 @@ void DesktopCapture::start(const Source &source) {
         state->pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             state->winDevice, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, state->size);
         state->session = state->pool.CreateCaptureSession(state->item);
+#ifdef NTDDI_WIN11_GE
+        if (auto cadence = state->session.try_as<IGraphicsCaptureSession5>())
+            // Leave room for display/camera phase jitter around the 30 Hz grid.
+            cadence.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{10000000 / 60});
+#endif
         if (source.kind == SourceKind::Stage)
             state->session.IsCursorCaptureEnabled(false);
         std::weak_ptr<State> weak = state;
@@ -222,8 +227,11 @@ void DesktopCapture::start(const Source &source) {
                 s->frame(sender);
         });
         state->closed = state->item.Closed([weak](auto const &, auto const &) {
-            if (auto s = weak.lock())
-                s->output->fail("The captured window or display was closed.");
+            if (auto s = weak.lock()) {
+                std::lock_guard lock(s->mutex);
+                if (!s->stopping.exchange(true))
+                    s->output->fail("The captured window or display was closed.");
+            }
         });
         state_ = state;
         state->session.StartCapture();
@@ -236,7 +244,11 @@ void DesktopCapture::stop() {
     auto state = std::move(state_);
     if (!state)
         return;
-    state->stopping = true;
+    {
+        // Wait out any in-flight publication before reusing the mailbox.
+        std::lock_guard lock(state->mutex);
+        state->stopping = true;
+    }
     // Never hold the frame mutex while closing: Close may wait for a callback.
     try {
         state->pool.FrameArrived(state->arrived);

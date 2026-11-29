@@ -37,36 +37,39 @@ int wmain(int argc, wchar_t **argv) {
         for (const auto &device : devices) {
             if (device.name.find(argv[1]) == std::wstring::npos)
                 continue;
-            Camera camera;
-            camera.start(device.id);
-            std::shared_ptr<const Frame> previous;
+            std::mutex mutex;
+            std::condition_variable ready;
             int received = 0;
             int64_t totalAge = 0, maxAge = 0, firstTime = 0, lastTime = 0;
-            for (int i = 0; i < 1500 && received < 120; ++i) {
-                auto frame = camera.frames.get(true);
-                if (frame && frame != previous) {
-                    ++received;
-                    previous = frame;
-                    auto now = clock100ns();
-                    if (!firstTime) firstTime = now;
-                    lastTime = now;
-                    auto age = now - frame->capturedAt;
-                    totalAge += age;
-                    maxAge = std::max(maxAge, age);
-                }
-                Sleep(20);
-            }
-            if (received < 120)
-                throw std::runtime_error("Camera did not supply 120 live frames within thirty seconds.");
-            std::cout << "PASS: " << narrow(camera.name) << " " << camera.mode.width << 'x'
-                      << camera.mode.height << " @ " << camera.mode.rateNumerator << '/'
-                      << camera.mode.rateDenominator << " fps; " << received << " live frames.\n";
+            Camera camera;
+            camera.onFrame = [&] {
+                const auto now = clock100ns();
+                const auto age = now - camera.frames.get()->capturedAt;
+                std::lock_guard lock(mutex);
+                if (received >= 120) return;
+                if (!received) firstTime = now;
+                lastTime = now;
+                totalAge += age;
+                maxAge = std::max(maxAge, age);
+                if (++received == 120) ready.notify_one();
+            };
+            camera.start(device.id);
+            std::unique_lock lock(mutex);
+            const bool complete = ready.wait_for(lock, std::chrono::seconds(30), [&] { return received == 120; });
+            lock.unlock();
+            // Join the callback before its local state goes out of scope.
+            auto mode = camera.mode;
+            const bool deviceTime = camera.deviceTimestamps;
+            camera.shutdown();
+            if (!complete) throw std::runtime_error("Camera did not supply 120 live frames within thirty seconds.");
+            std::cout << "PASS: " << narrow(camera.name) << " " << mode.width << 'x'
+                      << mode.height << " @ " << mode.rateNumerator << '/'
+                      << mode.rateDenominator << " fps; " << received << " live frames.\n";
             std::cout << "DeviceId: " << narrow(device.id) << '\n';
-            std::cout << "Timestamp: " << (camera.deviceTimestamps ? "driver QPC" : "delivery fallback")
+            std::cout << "Timestamp: " << (deviceTime ? "driver QPC" : "delivery fallback")
                       << "; mean/max frame age: " << totalAge / received / 10000.0 << "/"
                       << maxAge / 10000.0 << " ms; observed fps: "
                       << (received - 1) * 10000000.0 / (lastTime - firstTime) << '\n';
-            camera.shutdown();
             MFShutdown();
             return 0;
         }

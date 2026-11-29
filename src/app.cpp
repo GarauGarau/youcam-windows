@@ -8,6 +8,7 @@ namespace youcam {
 using namespace commands;
 namespace {
 constexpr UINT TrayMessage = WM_APP + 1;
+constexpr UINT CameraFrameMessage = WM_APP + 2;
 constexpr COLORREF Transparent = RGB(1, 2, 3);
 HWND makeControl(HWND parent, const wchar_t *type, const wchar_t *label, int id, DWORD style = 0) {
     HWND window = CreateWindowExW(0, type, label, WS_CHILD | WS_VISIBLE | style, 0, 0, 20, 20, parent,
@@ -202,6 +203,10 @@ void App::initialize() {
         recorder_.audio(std::move(samples), time, true);
     };
     if (!preview_) {
+        camera_.onFrame = [this] {
+            if (!framePosted_.exchange(true) && !PostMessageW(overlay_, CameraFrameMessage, 0, 0))
+                framePosted_ = false;
+        };
         cameras_ = Camera::devices();
         microphones_ = Microphone::devices();
         if (microphoneID_.empty())
@@ -224,7 +229,7 @@ void App::initialize() {
     ShowWindow(overlay_, SW_SHOWNOACTIVATE);
     renderCamera();
     showEditor();
-    SetTimer(overlay_, 1, 33, nullptr);
+    SetTimer(overlay_, 1, 100, nullptr);
 }
 void App::saveSettings() {
     if (!overlay_ || preview_)
@@ -305,7 +310,14 @@ int App::run() {
     return int(message.wParam);
 }
 void App::error(const std::string &message) {
-    MessageBoxW(panel_, wide(message).c_str(), L"YouCam", MB_OK | MB_ICONERROR);
+    // Capture and paint errors can recur on the next message. A modal dialog
+    // here pumps that same message recursively until the UI stack overflows.
+    auto text = wide(message);
+    if (noticeText_ != text || !IsWindowVisible(panel_)) {
+        noticeText_ = std::move(text);
+        SetWindowTextW(notice_, noticeText_.c_str());
+        ShowWindow(panel_, SW_SHOWNOACTIVATE);
+    }
 }
 void App::notify(const std::wstring &message) {
     noticeText_ = message;
@@ -361,6 +373,7 @@ void App::layoutPanel() {
 }
 void App::showPanel(bool show) {
     ShowWindow(panel_, show ? SW_SHOWNOACTIVATE : SW_HIDE);
+    if (show) updatePanel(recorder_.state());
     syncMicrophone();
 }
 void App::syncMicrophone() {
@@ -401,24 +414,8 @@ void App::selectCamera(const std::wstring &id) {
     }
     saveSettings();
 }
-void App::update() {
-    if (closing_)
-        return;
-    syncWindowCamera();
-    if (source_.kind == SourceKind::Window || desktopSource(source_.kind))
-        recorder_.setCameraOverlay(recordingCameraSettings());
-    if (source_.kind == SourceKind::Stage)
-        InvalidateRect(stage_, nullptr, FALSE);
-    else if (cameraVisible_ && IsWindowVisible(overlay_))
-        renderCamera();
-    if (cropping_) InvalidateRect(cropEditor_, nullptr, FALSE);
-    auto state = recorder_.state();
-    bool busy = state.phase != Phase::Idle;
-    if (!busy && systemAudioRunning_) {
-        systemAudioCapture_.shutdown();
-        systemAudioRunning_ = false;
-    }
-    excludeDesktopCamera(busy && desktopSource(source_.kind));
+void App::updatePanel(const RecordingState &state) {
+    const bool busy = state.phase != Phase::Idle;
     std::wstring status = L"Ready";
     if (state.phase == Phase::Starting)
         status = L"Starting at native resolution…";
@@ -457,6 +454,22 @@ void App::update() {
     if (systemAudioRunning_)
         peak = (peak + systemAudioCapture_.peak.load()) * (microphoneID_ != L"none" ? .5f : 1.f);
     SendMessageW(meter_, PBM_SETPOS, WPARAM(std::min(1.0f, peak) * 100), 0);
+}
+void App::update(bool refreshControls) {
+    if (closing_)
+        return;
+    syncWindowCamera();
+    auto state = recorder_.state();
+    bool busy = state.phase != Phase::Idle;
+    if (busy && (source_.kind == SourceKind::Window || desktopSource(source_.kind)))
+        recorder_.setCameraOverlay(recordingCameraSettings());
+    refreshPreview();
+    if (!busy && systemAudioRunning_) {
+        systemAudioCapture_.shutdown();
+        systemAudioRunning_ = false;
+    }
+    excludeDesktopCamera(busy && desktopSource(source_.kind));
+    if (refreshControls) updatePanel(state);
     if (state.phase != previousPhase_) {
         if (state.phase == Phase::Paused && !state.notice.empty())
             notify(wide(state.notice));
@@ -479,17 +492,17 @@ void App::update() {
     if (busy && micRunning_) {
         auto failure = microphone_.error();
         if (!failure.empty())
-            recorder_.stop("Microphone stopped: " + failure);
+            recorder_.requestStop("Microphone stopped: " + failure);
     }
     if (busy && systemAudioRunning_) {
         auto failure = systemAudioCapture_.error();
-        if (!failure.empty()) recorder_.stop("PC audio stopped: " + failure);
+        if (!failure.empty()) recorder_.requestStop("PC audio stopped: " + failure);
     }
     if (busy && source_.kind == SourceKind::Stage && !preview_) {
         try {
             camera_.frames.get(true);
         } catch (const std::exception &e) {
-            recorder_.stop(std::string("Camera stopped: ") + e.what());
+            recorder_.requestStop(std::string("Camera stopped: ") + e.what());
         }
     }
 }
@@ -818,7 +831,7 @@ void App::toggleRecording() {
     if (preview_ || picking_ || cropping_)
         return;
     if (recorder_.state().phase != Phase::Idle) {
-        recorder_.stop();
+        recorder_.requestStop();
         update();
         return;
     }
@@ -882,9 +895,12 @@ void App::resizeCamera(int width) {
         renderCamera();
         return;
     }
-    RECT bounds = monitorBounds(overlay_);
     auto frame = portraitMode() ? cameraFrame() : nullptr;
-    double aspect = cameraAspect(frame.get());
+    fitCameraWindow(width, cameraAspect(frame.get()));
+    renderCamera();
+}
+void App::fitCameraWindow(int width, double aspect) {
+    RECT bounds = monitorBounds(overlay_);
     int minimum = portraitMode() ? 1 : 120;
     width =
         std::clamp(width, minimum, std::max(minimum, std::min(960,
@@ -898,12 +914,15 @@ void App::resizeCamera(int width) {
     height += 2 * ShadowMargin;
     RECT rect{current.left, current.top, current.left + width, current.top + height};
     rect = constrained(rect, bounds);
-    SetWindowPos(overlay_, HWND_TOPMOST, rect.left, rect.top, width, height, SWP_NOACTIVATE);
-    renderCamera();
+    if (!sameRect(current, rect))
+        SetWindowPos(overlay_, HWND_TOPMOST, rect.left, rect.top, rectWidth(rect), rectHeight(rect), SWP_NOACTIVATE);
 }
-void App::paintCamera(HDC dc) {
-    (void)dc;
-    renderCamera();
+void App::refreshPreview() {
+    if (source_.kind == SourceKind::Stage)
+        InvalidateRect(stage_, nullptr, FALSE);
+    else if (cameraVisible_ && IsWindowVisible(overlay_))
+        renderCamera();
+    if (cropping_) InvalidateRect(cropEditor_, nullptr, FALSE);
 }
 void App::beginSelection() {
     if (!allowSourceChange())
@@ -1023,8 +1042,13 @@ LRESULT App::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_PAINT) {
         PAINTSTRUCT paint{};
         HDC dc = BeginPaint(window, &paint);
+        struct FinishPaint {
+            HWND window;
+            PAINTSTRUCT &paint;
+            ~FinishPaint() { EndPaint(window, &paint); }
+        } finish{window, paint};
         if (window == overlay_)
-            paintCamera(dc);
+            renderCamera();
         else if (window == stage_)
             paintStage(dc);
         else if (window == cropEditor_)
@@ -1033,7 +1057,6 @@ LRESULT App::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
             paintRegion(window, dc);
         else
             FillRect(dc, &paint.rcPaint, GetSysColorBrush(COLOR_WINDOW));
-        EndPaint(window, &paint);
         return 0;
     }
     if (message == WM_COMMAND) {
@@ -1079,10 +1102,17 @@ LRESULT App::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
         saveSettings();
         return 0;
     }
-    if (message == WM_TIMER && window == overlay_) {
-        update();
+    if (message == CameraFrameMessage && window == overlay_) {
+        framePosted_ = false;
+        if (!closing_) refreshPreview();
         return 0;
     }
+    if (message == WM_TIMER && window == overlay_) {
+        update(IsWindowVisible(panel_) != FALSE);
+        return 0;
+    }
+    if (message == WM_WINDOWPOSCHANGED && window == overlay_ && desktopCameraExcluded_)
+        recorder_.setCameraOverlay(recordingCameraSettings());
     if (message == WM_HOTKEY) {
         if (wparam == 1)
             toggleRecording();

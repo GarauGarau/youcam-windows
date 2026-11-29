@@ -236,6 +236,48 @@ void segment(Recorder &recorder, Frames &frames, int64_t base, bool irregular, i
         Sleep(2);
     }
 }
+
+void desktopMotionWithHeldCamera(const std::filesystem::path &path) {
+    const auto display = monitors().front();
+    RECT area{display.rect.left + 64, display.rect.top + 64, display.rect.left + 224, display.rect.top + 184};
+    HWND card = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"STATIC", L"YouCam motion test",
+                                WS_POPUP | WS_VISIBLE | SS_BLACKRECT, area.left, area.top, rectWidth(area),
+                                rectHeight(area), nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    require(card != nullptr, "Cannot create desktop motion fixture.");
+    struct CloseWindowOnExit { HWND h; ~CloseWindowOnExit() { DestroyWindow(h); } } close{card};
+    Source source{SourceKind::Region, display.handle, nullptr, area, L"Desktop motion fixture"};
+    source.cameraOverlay = {true, PlainCameraShape, false};
+    source.cameraOverlay.absolute = true;
+    source.cameraOverlay.left = 100;
+    source.cameraOverlay.top = 66;
+    source.cameraOverlay.width = source.cameraOverlay.height = 40;
+    Frames webcam;
+    Frame initial(40, 40);
+    initial.capturedAt = clock100ns();
+    webcam.put(std::move(initial));
+    Recorder recorder;
+    recorder.start(source, &webcam, false, path);
+    for (int i = 0; i < 500 && recorder.state().phase == Phase::Starting; ++i) Sleep(10);
+    require(recorder.state().phase == Phase::Recording, "Cannot start desktop motion test.");
+    Frame held(40, 40);
+    held.capturedAt = clock100ns();
+    webcam.put(std::move(held));
+    for (int pulse = 0; pulse < 2; ++pulse) {
+        Sleep(480);
+        SetWindowLongPtrW(card, GWL_STYLE, WS_POPUP | WS_VISIBLE | SS_WHITERECT);
+        RedrawWindow(card, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+        Sleep(180);
+        SetWindowLongPtrW(card, GWL_STYLE, WS_POPUP | WS_VISIBLE | SS_BLACKRECT);
+        RedrawWindow(card, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    }
+    Sleep(180);
+    recorder.stop();
+    require(recorder.state().error.empty(), "The held webcam stopped the desktop recording.");
+    const auto pulses = markers(path, false);
+    require(pulses.size() == 2, "Screen motion was lost between webcam frames.");
+    std::filesystem::remove(path);
+    std::cout << "PASS: independent desktop updates with a stationary webcam.\n";
+}
 }
 int main(int argc, char **argv) {
     std::filesystem::path path;
@@ -250,6 +292,7 @@ int main(int argc, char **argv) {
         const auto prefix = std::filesystem::temp_directory_path() /
                             (L"YouCam-sync-" + std::to_wstring(GetCurrentProcessId()));
         if (desktop) {
+            desktopMotionWithHeldCamera(prefix.wstring() + L"-motion.mp4");
             const auto display = monitors().front();
             for (auto kind : {SourceKind::Screen, SourceKind::Region}) {
                 path = prefix.wstring() + (kind == SourceKind::Screen ? L"-screen.mp4" : L"-region.mp4");

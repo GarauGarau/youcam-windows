@@ -1,5 +1,6 @@
 #include "visuals.h"
 #include <cstring>
+#include <wincodec.h>
 namespace youcam {
 using namespace Gdiplus;
 Drawing::Drawing() {
@@ -34,6 +35,72 @@ void drawImage(Graphics &g, const Frame &frame, RectF area, Crop crop, bool mirr
     g.DrawImage(&image, points, 3, sx, sy, sw, sh, UnitPixel, &attributes);
 }
 namespace {
+// WIC's area filter downsamples directly into the destination rows. This
+// avoids GDI+'s full-sensor intermediate for every small preview or overlay.
+void drawCameraPixels(Frame &out, const Frame &frame, RECT area, Crop crop, bool mirror, bool cover) {
+    auto src = cropPixels(frame.width, frame.height, crop);
+    int width = rectWidth(area), height = rectHeight(area);
+    const double scaleX = double(width) / src.width, scaleY = double(height) / src.height;
+    const double scale = cover ? std::max(scaleX, scaleY) : std::min(scaleX, scaleY);
+    if (cover) {
+        auto w = std::clamp(uint32_t(std::lround(width / scale)), 1u, src.width);
+        auto h = std::clamp(uint32_t(std::lround(height / scale)), 1u, src.height);
+        src.x += (src.width - w) / 2;
+        src.y += (src.height - h) / 2;
+        src.width = w;
+        src.height = h;
+    } else {
+        int w = std::clamp(int(std::lround(src.width * scale)), 1, width);
+        int h = std::clamp(int(std::lround(src.height * scale)), 1, height);
+        if (w != width || h != height) {
+            const uint32_t background = 0xff181818;
+            for (int y = area.top; y < area.bottom; ++y)
+                for (int x = area.left; x < area.right; ++x)
+                    std::memcpy(out.bgra.data() + (size_t(y) * out.width + x) * 4, &background, 4);
+        }
+        area.left += (width - w) / 2;
+        area.top += (height - h) / 2;
+        width = w;
+        height = h;
+    }
+    auto input = frame.bgra.data() + (size_t(src.y) * frame.width + src.x) * 4;
+    auto pixels = out.bgra.data() + (size_t(area.top) * out.width + area.left) * 4;
+    const UINT srcStride = frame.width * 4, dstStride = out.width * 4;
+    if (src.width == UINT(width) && src.height == UINT(height)) {
+        for (int y = 0; y < height; ++y)
+            std::memcpy(pixels + size_t(y) * dstStride, input + size_t(y) * srcStride, size_t(width) * 4);
+    } else {
+        ComPtr<IWICImagingFactory> factory;
+        check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)),
+              "Open camera image scaler");
+        ComPtr<IWICBitmap> bitmap;
+        check(factory->CreateBitmapFromMemory(src.width, src.height, GUID_WICPixelFormat32bppBGR, srcStride,
+                                              (src.height - 1) * srcStride + src.width * 4,
+                                              const_cast<BYTE *>(input), &bitmap), "Read camera crop");
+        ComPtr<IWICBitmapScaler> scaler;
+        check(factory->CreateBitmapScaler(&scaler), "Create camera image scaler");
+        check(scaler->Initialize(bitmap.Get(), width, height, scale < 1 ? WICBitmapInterpolationModeFant
+                                                                       : WICBitmapInterpolationModeLinear),
+              "Scale camera image");
+        check(scaler->CopyPixels(nullptr, dstStride, (height - 1) * dstStride + width * 4, pixels),
+              "Draw camera pixels");
+    }
+    // RGB32's fourth byte is unspecified. The layered window requires opaque
+    // pixels inside the mask. Mirror after filtering for identical framing.
+    for (int y = 0; y < height; ++y) {
+        auto row = pixels + size_t(y) * dstStride;
+        for (int x = 0; x < width; ++x) row[x * 4 + 3] = 255;
+        if (mirror) {
+            for (int x = 0; x < width / 2; ++x) {
+                auto left = row + size_t(x) * 4, right = row + size_t(width - 1 - x) * 4;
+                uint32_t tmp;
+                std::memcpy(&tmp, left, 4);
+                std::memcpy(left, right, 4);
+                std::memcpy(right, &tmp, 4);
+            }
+        }
+    }
+}
 float distanceToShape(float x, float y, float w, float h, int shape) {
     if (shape == 0)
         return std::hypot(x - w * .5f, y - h * .5f) - w * .5f;
@@ -44,45 +111,65 @@ float distanceToShape(float x, float y, float w, float h, int shape) {
     // lies on the flat interior/edges and uses the cheaper exact distance.
     return (qx > 0 && qy > 0 ? std::hypot(qx, qy) : std::max(qx, qy)) - radius;
 }
+struct MaskPixel { uint8_t coverage, alpha; };
+struct TileMask {
+    int width = 0, height = 0, shape = -1;
+    std::vector<MaskPixel> pixels;
+
+    void prepare(int w, int h, int s) {
+        if (w == width && h == height && s == shape) return;
+        const int stride = w + ShadowMargin * 2, rows = h + ShadowMargin * 2;
+        pixels.resize(size_t(stride) * rows);
+        for (int y = 0; y < rows; ++y) for (int x = 0; x < stride; ++x) {
+            float px = float(x) + .5f - ShadowMargin, py = float(y) + .5f - ShadowMargin;
+            float d = distanceToShape(px, py, float(w), float(h), s);
+            auto &p = pixels[size_t(y) * stride + x];
+            if (d <= -.5f) { p = {255, 255}; continue; }
+            float coverage = std::clamp(.5f - d, 0.f, 1.f);
+            float distance = std::max(0.f, distanceToShape(px, py - 7, float(w), float(h), s));
+            float shadow = 105.f * std::exp(-distance * distance / 170.f);
+            p = {uint8_t(std::lround(255 * coverage)),
+                 uint8_t(std::lround(255 * coverage + shadow * (1 - coverage)))};
+        }
+        width = w;
+        height = h;
+        shape = s;
+    }
+};
 }
 Frame cameraTile(const Frame *frame, int width, int height, int shape, Crop crop, bool mirror,
                  const std::wstring &message) {
     Frame out(width + ShadowMargin * 2, height + ShadowMargin * 2);
-    {
+    if (frame) {
+        drawCameraPixels(out, *frame, {ShadowMargin, ShadowMargin, ShadowMargin + width, ShadowMargin + height},
+                         crop, mirror, shape != PlainCameraShape);
+    } else {
         Bitmap surface(out.width, out.height, int(out.width * 4), PixelFormat32bppPARGB, out.bgra.data());
         Graphics g(&surface);
         RectF area{float(ShadowMargin), float(ShadowMargin), float(width), float(height)};
         SolidBrush black(Color(255, 24, 24, 24));
         g.FillRectangle(&black, area);
-        if (frame)
-            drawImage(g, *frame, area, crop, mirror, shape != PlainCameraShape);
-        else {
-            Font font(L"Segoe UI", 13, FontStyleRegular, UnitPixel);
-            SolidBrush ink(Color(255, 225, 225, 225));
-            StringFormat format;
-            format.SetAlignment(StringAlignmentCenter);
-            format.SetLineAlignment(StringAlignmentCenter);
-            RectF textArea(area.X + 20, area.Y + 20, area.Width - 40, area.Height - 40);
-            g.DrawString(message.c_str(), -1, &font, textArea, &format, &ink);
-        }
+        Font font(L"Segoe UI", 13, FontStyleRegular, UnitPixel);
+        SolidBrush ink(Color(255, 225, 225, 225));
+        StringFormat format;
+        format.SetAlignment(StringAlignmentCenter);
+        format.SetLineAlignment(StringAlignmentCenter);
+        RectF textArea(area.X + 20, area.Y + 20, area.Width - 40, area.Height - 40);
+        g.DrawString(message.c_str(), -1, &font, textArea, &format, &ink);
     }
     // The portrait preview shows the entire crop with square corners and no shadow.
     if (shape == PlainCameraShape) return out;
     // Premultiplied alpha gives every shape a real translucent soft shadow.
     // A signed-distance edge also avoids jagged circle/rounded-rectangle masks.
-    for (uint32_t y = 0; y < out.height; ++y)
-        for (uint32_t x = 0; x < out.width; ++x) {
-            float px = float(x) + .5f - ShadowMargin, py = float(y) + .5f - ShadowMargin;
-            float d = distanceToShape(px, py, float(width), float(height), shape);
-            auto p = &out.bgra[(size_t(y) * out.width + x) * 4];
-            if (d <= -.5f) { p[3] = 255; continue; }
-            float coverage = std::clamp(.5f - d, 0.f, 1.f);
-            float shadowDistance = std::max(0.f, distanceToShape(px, py - 7, float(width), float(height), shape));
-            float shadow = 105.f * std::exp(-shadowDistance * shadowDistance / 170.f);
-            for (int c = 0; c < 3; ++c)
-                p[c] = uint8_t(std::lround(p[c] * coverage));
-            p[3] = uint8_t(std::lround(255 * coverage + shadow * (1 - coverage)));
-        }
+    thread_local TileMask mask;
+    mask.prepare(width, height, shape);
+    for (size_t i = 0; i < mask.pixels.size(); ++i) {
+        const auto [coverage, alpha] = mask.pixels[i];
+        if (coverage == 255) continue;
+        auto p = out.bgra.data() + i * 4;
+        for (int c = 0; c < 3; ++c) p[c] = uint8_t((p[c] * coverage + 127) / 255);
+        p[3] = alpha;
+    }
     return out;
 }
 Frame topography(int width, int height, double seconds) {
@@ -169,30 +256,20 @@ Frame composeFullScreen(int width, int height, const Frame *frame, Crop crop, bo
                         const std::wstring &message) {
     Frame image(width, height);
     image.capturedAt = frame ? frame->capturedAt : 0;
-    {
+    if (frame) {
+        drawCameraPixels(image, *frame, {0, 0, width, height}, crop, mirror, true);
+    } else {
         Bitmap surface(width, height, width * 4, PixelFormat32bppPARGB, image.bgra.data());
         Graphics g(&surface);
         g.Clear(Color(255, 24, 24, 24));
         RectF area(0, 0, float(width), float(height));
-        if (frame) drawImage(g, *frame, area, crop, false, true);
-        else {
-            Font font(L"Segoe UI", 18, FontStyleRegular, UnitPixel);
-            SolidBrush ink(Color(255, 225, 225, 225));
-            StringFormat format;
-            format.SetAlignment(StringAlignmentCenter);
-            format.SetLineAlignment(StringAlignmentCenter);
-            g.DrawString(message.c_str(), -1, &font, area, &format, &ink);
-        }
+        Font font(L"Segoe UI", 18, FontStyleRegular, UnitPixel);
+        SolidBrush ink(Color(255, 225, 225, 225));
+        StringFormat format;
+        format.SetAlignment(StringAlignmentCenter);
+        format.SetLineAlignment(StringAlignmentCenter);
+        g.DrawString(message.c_str(), -1, &font, area, &format, &ink);
     }
-    // Reflect the rendered pixels exactly. GDI+'s negative-width image mapping
-    // can shift the sampling grid by a pixel and expose a different edge.
-    if (frame && mirror)
-        for (int y = 0; y < height; ++y)
-            for (int x = 0; x < width / 2; ++x) {
-                auto left = image.bgra.begin() + (size_t(y) * width + x) * 4;
-                auto right = image.bgra.begin() + (size_t(y) * width + width - 1 - x) * 4;
-                std::swap_ranges(left, left + 4, right);
-            }
     return image;
 }
 RECT windowCameraRect(int width, int height, const CameraOverlay &overlay) {
@@ -236,26 +313,31 @@ void blitFrame(HDC dc, const Frame &frame) {
     SetDIBitsToDevice(dc, 0, 0, frame.width, frame.height, 0, 0, 0, frame.height, frame.bgra.data(),
                       &info, DIB_RGB_COLORS);
 }
-void updateLayer(HWND window, const Frame &frame) {
-    BITMAPINFO info{};
-    info.bmiHeader = {sizeof(BITMAPINFOHEADER), LONG(frame.width), -LONG(frame.height), 1, 32, BI_RGB};
-    HDC screen = GetDC(nullptr), memory = CreateCompatibleDC(screen);
-    void *bits = nullptr;
-    HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!bitmap || !memory) {
-        if (bitmap) DeleteObject(bitmap);
-        if (memory) DeleteDC(memory);
-        ReleaseDC(nullptr, screen);
-        throw std::runtime_error("Cannot allocate camera display.");
+CameraLayer::~CameraLayer() {
+    if (dc_) DeleteDC(dc_);
+    if (bitmap_) DeleteObject(bitmap_);
+}
+void CameraLayer::present(HWND window, const Frame &frame) {
+    if (!dc_) dc_ = CreateCompatibleDC(nullptr);
+    if (!dc_) throw std::runtime_error("Cannot create camera display context.");
+    if (LONG(frame.width) != size_.cx || LONG(frame.height) != size_.cy) {
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), LONG(frame.width), -LONG(frame.height), 1, 32, BI_RGB};
+        void *bits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(dc_, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap || !SelectObject(dc_, bitmap)) {
+            if (bitmap) DeleteObject(bitmap);
+            throw std::runtime_error("Cannot allocate camera display.");
+        }
+        if (bitmap_) DeleteObject(bitmap_);
+        bitmap_ = bitmap;
+        bits_ = bits;
+        size_ = {LONG(frame.width), LONG(frame.height)};
     }
-    auto previous = SelectObject(memory, bitmap);
-    std::memcpy(bits, frame.bgra.data(), frame.bgra.size());
-    SIZE size{LONG(frame.width), LONG(frame.height)};
+    std::memcpy(bits_, frame.bgra.data(), frame.bgra.size());
     POINT origin{};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    BOOL ok = UpdateLayeredWindow(window, screen, nullptr, &size, memory, &origin, 0, &blend, ULW_ALPHA);
-    SelectObject(memory, previous);
-    DeleteObject(bitmap); DeleteDC(memory); ReleaseDC(nullptr, screen);
-    if (!ok) throw std::runtime_error("Cannot update translucent camera display.");
+    if (!UpdateLayeredWindow(window, nullptr, nullptr, &size_, dc_, &origin, 0, &blend, ULW_ALPHA))
+        throw std::runtime_error("Cannot update translucent camera display.");
 }
 } // namespace youcam

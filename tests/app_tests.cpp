@@ -66,6 +66,103 @@ struct AppTest {
         }
         std::cout << "PASS: app camera switching, remembered selection, restart and shutdown." << std::endl;
     }
+    // Opt-in hardware measurement. Decode each local test movie, then remove it.
+    static void liveRecording(const std::string &name) {
+        const auto devices = Camera::devices();
+        auto device = std::find_if(devices.begin(), devices.end(), [&](const Device &d) {
+            return narrow(d.name).find(name) != std::string::npos;
+        });
+        require(device != devices.end(), "Requested camera is not connected.");
+        const auto prefix = std::filesystem::temp_directory_path() /
+                            (L"YouCam-live-" + std::to_wstring(GetCurrentProcessId()));
+        struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); } };
+        require(std::filesystem::create_directory(prefix), "Cannot create a new live-test directory.");
+        Cleanup directory{prefix};
+        auto ini = prefix / L"settings.ini";
+        Cleanup settings{ini};
+        require(WritePrivateProfileStringW(L"YouCam", L"Camera", device->id.c_str(), ini.c_str()) &&
+                WritePrivateProfileStringW(L"YouCam", L"Microphone", L"none", ini.c_str()), "Cannot isolate settings.");
+        App app(GetModuleHandleW(nullptr), false, ini.wstring());
+        pump(1600);
+        require(app.camera_.frames.get(true) != nullptr, "No live camera input.");
+        for (int mode : {commands::WholeScreen, commands::CameraOnly, commands::StagePlain}) {
+            app.command(mode);
+            pump(250);
+            auto source = app.source_;
+            source.cameraOverlay = app.recordingCameraSettings();
+            source.mirror = mode == commands::CameraOnly && app.mirrored_;
+            app.excludeDesktopCamera(desktopSource(source.kind));
+            auto &input = mode == commands::StagePlain ? app.stageFrames_ : app.camera_.frames;
+            DesktopCapture sharedStage;
+            if (mode == commands::StagePlain) sharedStage.start(source);
+            Cleanup movie{prefix / (std::to_wstring(mode) + L".mp4")};
+            app.recorder_.start(source, &input, false, movie.path);
+            for (int i = 0; i < 300 && app.recorder_.state().phase == Phase::Starting; ++i) pump(20);
+            require(app.recorder_.state().phase == Phase::Recording, "Live recording failed to start.");
+            const auto start = clock100ns();
+            int previews = 0;
+            int64_t previousTime = 0;
+            const auto sharedStart = sharedStage.frames->count();
+            auto previousTile = app.displayedFrame_;
+            while (clock100ns() - start < 120000000) {
+                MSG msg{};
+                if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                } else MsgWaitForMultipleObjects(0, nullptr, FALSE, 5, QS_ALLINPUT);
+                if (mode == commands::StagePlain) {
+                    auto scene = app.stageFrames_.get();
+                    if (scene && scene->capturedAt != previousTime) {
+                        ++previews;
+                        previousTime = scene->capturedAt;
+                    }
+                } else if (previousTile.owner_before(app.displayedFrame_) ||
+                           app.displayedFrame_.owner_before(previousTile)) {
+                    // A newer capture can retire the displayed input before
+                    // presentation returns. Its control block still identifies it.
+                    ++previews;
+                    previousTile = app.displayedFrame_;
+                }
+            }
+            const double seconds = (clock100ns() - start) / 10000000.0;
+            const auto shared = sharedStage.frames->count() - sharedStart;
+            app.recorder_.requestStop();
+            sharedStage.stop();
+            for (int i = 0; i < 500 && app.recorder_.state().phase != Phase::Idle; ++i) pump(20);
+            auto state = app.recorder_.state();
+            require(state.error.empty() && state.saved == movie.path, "Live recording failed to save.");
+            ComPtr<IMFSourceReader> reader;
+            check(MFCreateSourceReaderFromURL(movie.path.c_str(), nullptr, &reader), "Open live test movie");
+            const DWORD stream = DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+            ComPtr<IMFMediaType> decoded;
+            check(MFCreateMediaType(&decoded), "Create decoded format");
+            decoded->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            decoded->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+            check(reader->SetCurrentMediaType(stream, nullptr, decoded.Get()), "Decode live movie");
+            int64_t count = 0;
+            for (;;) {
+                DWORD flags = 0;
+                LONGLONG timestamp = 0;
+                ComPtr<IMFSample> sample;
+                check(reader->ReadSample(stream, 0, nullptr, &flags, &timestamp, &sample), "Read live movie");
+                if (sample) {
+                    require(std::abs(timestamp - count * 10000000 / 30) < 400, "Gap in live MP4 timestamps.");
+                    ++count;
+                }
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+            }
+            require(previews > 1 && count == (state.elapsed * 30 + 5000000) / 10000000, "Incomplete live recording.");
+            std::cout << narrow(device->name) << " | " << narrow(source.name) << " | " << state.width << 'x'
+                      << state.height << " | displayed camera fps " << previews / seconds
+                      << " | distinct camera fps encoded " << state.cameraFrames * 10000000.0 / state.elapsed << " | "
+                      << count << " decoded frames at 30 fps";
+            if (mode == commands::StagePlain) {
+                require(shared > 1, "Independent screen-sharing capture stalled.");
+                std::cout << " | shared window capture fps " << shared / seconds;
+            }
+            std::cout << std::endl;
+        }
+    }
     static void run() {
         auto settings = std::filesystem::temp_directory_path() /
                         (L"YouCam-ui-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
@@ -294,6 +391,14 @@ struct AppTest {
         require(app.crop_.left == normalCrop.left && app.crop_.right == normalCrop.right,
                 "Leaving portrait mode must restore the original camera crop.");
         std::cout << "PASS: portrait source, preview aspect, rotation, independent crop, apply/cancel/reset and hide.\n";
+        app.command(commands::WholeScreen);
+        app.camera_.frames.fail("Camera disconnected");
+        for (int i = 0; i < 3; ++i) SendMessageW(app.overlay_, WM_TIMER, 1, 0);
+        require(app.cameraError_ == "Camera disconnected", "Idle camera loss must reach the preview.");
+        app.error("Recurring device error");
+        app.error("Recurring device error");
+        require(IsWindowVisible(app.panel_) && app.noticeText_ == L"Recurring device error",
+                "Recurring errors must stay readable in the responsive recording panel.");
         std::cout << "PASS: window camera anchoring, move/resize, preview hiding, minimize/restore and opt-out.\n";
         std::cout << "PASS: double click, crop drag, mirror, apply/cancel/reset, F11/Esc, wheel, "
                      "control exclusion and actual stage recording.\n";
@@ -337,6 +442,8 @@ int main(int argc, char **argv) {
         youcam::check(MFStartup(MF_VERSION), "Initialize multimedia");
         if (argc > 1 && std::string(argv[1]) == "--camera-switch")
             youcam::AppTest::hardwareCameraSwitch();
+        else if (argc == 3 && std::string(argv[1]) == "--live-recording")
+            youcam::AppTest::liveRecording(argv[2]);
         else {
             youcam::AppTest::run();
             youcam::AppTest::portraitSettings();

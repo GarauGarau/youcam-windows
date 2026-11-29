@@ -218,6 +218,16 @@ int main(int argc, char **argv) {
         for (auto format : {AudioFormat{48000, 1, 4}, AudioFormat{48000, 2, 3}, AudioFormat{48000, 4, 0x33},
                              AudioFormat{44100, 2, 3}, AudioFormat{96000, 2, 3}})
             movieTest(directory / (std::to_wstring(index++) + L".mp4"), format);
+        auto existing = directory / L"0.mp4";
+        auto original = read(existing);
+        Frames frames;
+        frames.put(Frame(64, 48));
+        Recorder collision;
+        collision.start({SourceKind::Camera}, &frames, false, existing);
+        for (int i = 0; i < 200 && collision.state().phase == Phase::Starting; ++i) Sleep(10);
+        collision.stop();
+        require(!collision.state().error.empty() && collision.state().saved.empty() && read(existing) == original,
+                "An unsuccessful recording must not overwrite or remove a previous MP4.");
         MFShutdown();
         std::filesystem::remove_all(directory);
         std::cout << "PASS: lossless precision, headroom, channels, timing, no overwrite, and MP4 compatibility.\n";

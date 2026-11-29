@@ -1,7 +1,31 @@
 #include "camera.h"
 #include <cstring>
+#include <ks.h>
+#include <ksmedia.h>
+#include <ksproxy.h>
 namespace youcam {
 namespace {
+bool cameraControl(IKsControl *control, ULONG id, ULONG operation, KSPROPERTY_CAMERACONTROL_S &value) {
+    value.Property = {PROPSETID_VIDCAP_CAMERACONTROL, id, operation};
+    ULONG bytes = 0;
+    return SUCCEEDED(control->KsProperty(&value.Property, sizeof(value), &value, sizeof(value), &bytes));
+}
+// Auto exposure can trade 30 fps for very long exposures. Keep automatic
+// exposure/gain, but ask for constant cadence while this stream is open.
+bool exposurePriority(IMFMediaSource *source, bool restore) {
+    ComPtr<IKsControl> control;
+    KSPROPERTY_CAMERACONTROL_S value{};
+    if (FAILED(source->QueryInterface(IID_PPV_ARGS(&control))))
+        return false;
+    if (!restore && (!cameraControl(control.Get(), KSPROPERTY_CAMERACONTROL_EXPOSURE, KSPROPERTY_TYPE_GET, value) ||
+                     !(value.Flags & KSPROPERTY_CAMERACONTROL_FLAGS_AUTO)))
+        return false;
+    if (!cameraControl(control.Get(), KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY, KSPROPERTY_TYPE_GET, value) ||
+        value.Value != (restore ? 0 : 1))
+        return false;
+    value.Value = restore ? 1 : 0;
+    return cameraControl(control.Get(), KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY, KSPROPERTY_TYPE_SET, value);
+}
 std::wstring attributeString(IMFAttributes *attributes, REFGUID key) {
     WCHAR *text = nullptr;
     UINT32 length = 0;
@@ -134,6 +158,12 @@ void Camera::start(const std::wstring &id) {
             if (nativeWidth != w || nativeHeight != h)
                 continue;
             mode = item.mode;
+            UINT32 rate = 0, denominator = 0;
+            if (SUCCEEDED(MFGetAttributeRatio(native.Get(), MF_MT_FRAME_RATE, &rate, &denominator)) &&
+                rate && denominator) {
+                mode.rateNumerator = rate;
+                mode.rateDenominator = denominator;
+            }
             configured = true;
             break;
         }
@@ -143,6 +173,7 @@ void Camera::start(const std::wstring &id) {
                 narrow(dimensions(candidates.front().mode.width, candidates.front().mode.height));
             check(FAILED(last) ? last : E_FAIL, detail.c_str());
         }
+        restoreExposurePriority_ = exposurePriority(source_.Get(), false);
         stop_ = false;
         thread_ = std::thread([this] { read(); });
     } catch (const std::exception &error) {
@@ -177,6 +208,8 @@ void Camera::read() {
                     std::memcpy(&frame.bgra[size_t(y) * mode.width * 4], top + ptrdiff_t(y) * stride,
                                 size_t(mode.width) * 4);
         };
+        int64_t lastCapture = 0;
+        CaptureBuffers buffers;
         while (!stop_) {
             DWORD flags = 0;
             LONGLONG timestamp = 0;
@@ -186,7 +219,7 @@ void Camera::read() {
             if (stop_)
                 break;
             check(hr, "Read camera frame");
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+            if (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR))
                 throw std::runtime_error("The camera was disconnected.");
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
                 // Some drivers announce the negotiated type with the first
@@ -212,35 +245,60 @@ void Camera::read() {
                 continue;
             ComPtr<IMFMediaBuffer> buffer;
             check(sample->ConvertToContiguousBuffer(&buffer), "Read camera pixels");
-            Frame frame(mode.width, mode.height);
+            auto frame = buffers.acquire(mode.width, mode.height);
             UINT64 deviceTime = 0;
-            deviceTimestamps = SUCCEEDED(sample->GetUINT64(MFSampleExtension_DeviceTimestamp, &deviceTime)) &&
-                               deviceTime != 0;
-            frame.capturedAt = deviceTimestamps ? int64_t(deviceTime) : clock100ns();
+            const auto now = clock100ns();
+            // Drivers occasionally return stream-relative or stale timestamps.
+            // Only use a device timestamp on the same QPC timeline as WASAPI.
+            const bool validTime = SUCCEEDED(sample->GetUINT64(MFSampleExtension_DeviceTimestamp, &deviceTime)) &&
+                                   deviceTime > UINT64(lastCapture) && deviceTime <= UINT64(now) &&
+                                   now - int64_t(deviceTime) < 30000000;
+            deviceTimestamps = validTime;
+            frame->capturedAt = lastCapture = validTime ? int64_t(deviceTime) : now;
             ComPtr<IMF2DBuffer> twoDimensional;
             BYTE *pixels = nullptr;
             LONG stride = defaultStride;
+            const auto rowBytes = mode.width * (nv12 ? 1u : 4u);
+            const auto rows = mode.height + (nv12 ? mode.height / 2 : 0);
+            auto validStride = [&](LONG pitch) {
+                return (pitch >= 0 || !nv12) && std::abs(int64_t(pitch)) >= rowBytes;
+            };
             if (SUCCEEDED(buffer.As(&twoDimensional))) {
-                check(twoDimensional->Lock2D(&pixels, &stride), "Lock camera image");
-                if (nv12 && stride < LONG(mode.width)) {
-                    twoDimensional->Unlock2D();
-                    throw std::runtime_error("Invalid camera NV12 stride.");
+                ComPtr<IMF2DBuffer2> sized;
+                BYTE *begin = nullptr;
+                DWORD length = 0;
+                if (SUCCEEDED(twoDimensional.As(&sized)))
+                    check(sized->Lock2DSize(MF2DBuffer_LockFlags_Read, &pixels, &stride, &begin, &length),
+                          "Lock camera image for reading");
+                else
+                    check(twoDimensional->Lock2D(&pixels, &stride), "Lock camera image");
+                bool fits = validStride(stride);
+                if (sized) {
+                    const auto offset = uintptr_t(pixels) - uintptr_t(begin);
+                    const auto distance = uint64_t(std::abs(int64_t(stride))) * (rows - 1);
+                    fits = fits && offset <= length && rowBytes <= length - offset &&
+                           distance <= (stride < 0 ? offset : length - offset - rowBytes);
                 }
-                decode(frame, pixels, stride);
+                if (!fits) {
+                    twoDimensional->Unlock2D();
+                    throw std::runtime_error("Invalid camera image layout.");
+                }
+                decode(*frame, pixels, stride);
                 twoDimensional->Unlock2D();
             } else {
                 DWORD length = 0;
                 check(buffer->Lock(&pixels, nullptr, &length), "Lock camera buffer");
-                auto required = uint64_t(std::abs(stride)) * mode.height * (nv12 ? 3 : 2) / 2;
-                if (required > length || (nv12 && stride < LONG(mode.width))) {
+                auto pitch = uint64_t(std::abs(int64_t(stride)));
+                if (!validStride(stride) || pitch * (rows - 1) + rowBytes > length) {
                     buffer->Unlock();
                     throw std::runtime_error("Incomplete full-resolution camera frame.");
                 }
-                BYTE *top = !nv12 && stride < 0 ? pixels + size_t(mode.height - 1) * size_t(-stride) : pixels;
-                decode(frame, top, stride);
+                BYTE *top = stride < 0 ? pixels + (mode.height - 1) * pitch : pixels;
+                decode(*frame, top, stride);
                 buffer->Unlock();
             }
             frames.put(std::move(frame));
+            if (onFrame) onFrame();
         }
     } catch (const std::exception &error) {
         if (!stop_)
@@ -256,6 +314,9 @@ void Camera::shutdown() {
         reader_->Flush(DWORD(MF_SOURCE_READER_ALL_STREAMS));
     if (thread_.joinable())
         thread_.join();
+    if (source_ && restoreExposurePriority_)
+        exposurePriority(source_.Get(), true);
+    restoreExposurePriority_ = false;
     if (source_)
         source_->Shutdown();
     reader_.Reset();

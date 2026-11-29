@@ -6,6 +6,7 @@ using namespace commands;
 std::shared_ptr<const Frame> App::cameraFrame() {
     try {
         auto frame = camera_.frames.get(!preview_);
+        if (frame) cameraError_.clear();
         if (!portraitMode() || !frame) {
             portraitInput_.reset();
             portraitFrame_.reset();
@@ -35,24 +36,32 @@ double App::cameraAspect(const Frame *frame) const {
 void App::renderCamera() {
     if (!overlay_) return;
     auto frame = cameraFrame();
-    int width = cameraWidth_;
-    int height = std::max(1, int(width / cameraAspect(frame.get())));
+    const double aspect = cameraAspect(frame.get());
+    int width = cameraWidth_, height = std::max(1, int(width / aspect));
     if (portraitMode()) {
         RECT current{};
         GetWindowRect(overlay_, &current);
         if (rectWidth(current) != width + 2 * ShadowMargin || rectHeight(current) != height + 2 * ShadowMargin) {
-            resizeCamera(width);
-            return;
+            fitCameraWindow(width, aspect);
+            GetWindowRect(overlay_, &current);
+            width = std::max(1, rectWidth(current) - 2 * ShadowMargin);
+            height = std::max(1, rectHeight(current) - 2 * ShadowMargin);
         }
     }
     if (windowCameraActive() && rectWidth(windowPreviewRect_) > 0) {
         width = rectWidth(windowPreviewRect_);
         height = rectHeight(windowPreviewRect_);
     }
-    auto image = cameraTile(frame.get(), width, height, portraitMode() ? PlainCameraShape : shape_,
-                            cameraCrop(), cameraMirror(),
-                            cameraError_.empty() ? L"Starting camera…" : wide(cameraError_));
-    updateLayer(overlay_, image);
+    CameraOverlay tile{true, portraitMode() ? PlainCameraShape : shape_, cameraMirror(), cameraCrop()};
+    tile.width = width;
+    tile.height = height;
+    std::wstring message = frame ? L"" : cameraError_.empty() ? L"Starting camera…" : wide(cameraError_);
+    if (displayedFrame_.lock() == frame && tile == displayedTile_ && message == displayedMessage_) return;
+    auto image = cameraTile(frame.get(), width, height, tile.shape, tile.crop, tile.mirror, message);
+    cameraLayer_.present(overlay_, image);
+    displayedFrame_ = frame;
+    displayedTile_ = tile;
+    displayedMessage_ = std::move(message);
 }
 bool App::windowCameraActive() const {
     return source_.kind == SourceKind::Window && windowCamera_.enabled;
@@ -70,7 +79,7 @@ CameraOverlay App::recordingCameraSettings() const {
     if (!desktopSource(source_.kind) || !cameraVisible_ || !IsWindowVisible(overlay_)) return overlay;
     // Showing a camera during a recording may still be starting its device.
     // Keep recording the desktop until the first real camera frame arrives.
-    if (!camera_.frames.get()) return overlay;
+    if (!camera_.frames.hasFrame()) return overlay;
     RECT bounds{}, intersection{};
     GetWindowRect(overlay_, &bounds);
     if (!IntersectRect(&intersection, &bounds, &source_.area)) return overlay;
@@ -99,6 +108,7 @@ void App::syncWindowCamera() {
     if (!windowCameraActive()) {
         if (windowCameraAttached_) {
             windowCameraAttached_ = false;
+            SetTimer(overlay_, 1, 100, nullptr);
             SetWindowPos(overlay_, nullptr, floatingCameraRect_.left, floatingCameraRect_.top,
                          rectWidth(floatingCameraRect_), rectHeight(floatingCameraRect_),
                          SWP_NOACTIVATE | SWP_NOZORDER);
@@ -110,6 +120,8 @@ void App::syncWindowCamera() {
     if (!windowCameraAttached_) {
         GetWindowRect(overlay_, &floatingCameraRect_);
         windowCameraAttached_ = true;
+        // The target can move or resize even while the camera image is static.
+        SetTimer(overlay_, 1, 33, nullptr);
     }
     if (!IsWindow(source_.window) || hiddenWindow(source_.window)) {
         ShowWindow(overlay_, SW_HIDE);
