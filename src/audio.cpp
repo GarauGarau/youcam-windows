@@ -7,6 +7,58 @@
 #include <cstring>
 
 namespace youcam {
+int64_t AudioPacketClock::place(std::vector<float> &samples, uint64_t position, int64_t qpc,
+                                int64_t now, bool discontinuity) {
+    const auto rate = format_.rate;
+    const auto channels = format_.channels;
+    const auto frames = int64_t(samples.size() / channels);
+    auto ticks = [rate](int64_t n) { return (n * 10000000 + rate / 2) / rate; };
+    const bool valid = qpc > 0 && qpc <= now && now - qpc < 30000000;
+    auto start = origin_ + ticks(written_);
+    const bool positionJump = valid && nextPosition_ && position != *nextPosition_;
+    const bool firstDeviceTime = valid && !nextPosition_ && std::abs(qpc - start) > 10000;
+    // A loopback endpoint can stop sending packets while playback is idle.
+    const bool idleGap = valid && qpc - start > 500000 && now - lastArrival_ > 500000;
+    if (origin_ < 0 || discontinuity || positionJump || firstDeviceTime || idleGap) {
+        start = origin_ = valid ? qpc : now - ticks(frames);
+        written_ = 0;
+        driftFrames_ = 0;
+        nextPosition_.reset();
+    } else if (valid && frames >= 3) {
+        // Adjacent device frames are continuous even when their individual QPC
+        // readings wobble. Follow only sustained drift against the video clock.
+        const double error = double(std::clamp<int64_t>(qpc - start, -100000, 100000)) * rate / 10000000;
+        const double weight = std::min(1.0, double(frames) / (.25 * rate));
+        driftFrames_ += weight * (error - driftFrames_);
+        const double excess = std::abs(driftFrames_) - rate / 1000.0;
+        if (excess > 0) {
+            const auto adjustment = std::min<int64_t>(int64_t(std::ceil(excess)), std::max<int64_t>(1, frames / 100));
+            const auto change = driftFrames_ > 0 ? adjustment : -adjustment;
+            const auto length = frames + change;
+            // Distribute the correction inside this packet. Preserve its edges
+            // so that no syllable acquires a step at the next packet boundary.
+            std::vector<float> aligned(size_t(length) * channels);
+            for (int64_t i = 0; i < length; ++i) {
+                const auto numerator = i * (frames - 1);
+                const auto left = numerator / (length - 1);
+                const auto right = std::min(left + 1, frames - 1);
+                const auto fraction = double(numerator % (length - 1)) / (length - 1);
+                for (uint16_t ch = 0; ch < channels; ++ch) {
+                    const double a = samples[size_t(left) * channels + ch];
+                    aligned[size_t(i) * channels + ch] = float(a + fraction * (samples[size_t(right) * channels + ch] - a));
+                }
+            }
+            samples.swap(aligned);
+            driftFrames_ -= change;
+        }
+    }
+    if (valid) nextPosition_ = position + frames;
+    else if (nextPosition_) *nextPosition_ += frames;
+    written_ += samples.size() / channels;
+    lastArrival_ = now;
+    return start;
+}
+
 std::vector<Device> Microphone::devices() {
     ComPtr<IMMDeviceEnumerator> enumerator;
     check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)),
@@ -119,7 +171,7 @@ void Microphone::read(std::wstring id, bool loopback, bool stereo) {
             started_ = true;
         }
         ready_.notify_all();
-        CaptureClock captureClock;
+        AudioPacketClock captureClock({format.nSamplesPerSec, format.nChannels, mask});
         HANDLE events[] = {stopEvent_, available};
         while (WaitForMultipleObjects(2, events, FALSE, 1000) != WAIT_OBJECT_0) {
             UINT32 packet = 0;
@@ -133,10 +185,6 @@ void Microphone::read(std::wstring id, bool loopback, bool stereo) {
                       "Read microphone samples");
                 if (!count) break; // The endpoint can report an empty packet after polling.
                 const auto now = clock100ns();
-                const auto streamTime = position <= INT64_MAX / 10000000
-                    ? int64_t(position) * 10000000 / format.nSamplesPerSec : -1;
-                const auto captured = captureClock.resolve(status & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR ? 0 : int64_t(timestamp),
-                    streamTime, now, now - int64_t(count) * 10000000 / format.nSamplesPerSec);
                 std::vector<float> output(size_t(count) * format.nChannels, 0);
                 float maximum = 0;
                 double gain = std::pow(10.0, gainDB.load() / 20.0);
@@ -168,8 +216,12 @@ void Microphone::read(std::wstring id, bool loopback, bool stereo) {
                 }
                 check(capture->ReleaseBuffer(count), "Release microphone samples");
                 peak = maximum;
-                if (samples)
+                if (samples) {
+                    const auto captured = captureClock.place(output, position,
+                        status & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR ? 0 : int64_t(timestamp),
+                        now, (status & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0);
                     samples(std::move(output), captured);
+                }
                 check(capture->GetNextPacketSize(&packet), "Poll microphone samples");
             }
         }

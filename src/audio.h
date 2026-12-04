@@ -1,6 +1,18 @@
 #pragma once
 #include "wave.h"
+#include <optional>
 namespace youcam {
+class AudioPacketClock {
+    AudioFormat format_;
+    int64_t origin_ = -1, written_ = 0, lastArrival_ = 0;
+    std::optional<uint64_t> nextPosition_;
+    double driftFrames_ = 0;
+  public:
+    explicit AudioPacketClock(AudioFormat format) : format_(format) {}
+    int64_t place(std::vector<float> &samples, uint64_t position, int64_t qpc,
+                  int64_t now, bool discontinuity);
+};
+
 class Microphone {
     std::thread thread_;
     HANDLE stopEvent_ = nullptr;

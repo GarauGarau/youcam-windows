@@ -9,6 +9,50 @@
 using namespace youcam;
 namespace {
 void require(bool ok, const char *message) { if (!ok) throw std::runtime_error(message); }
+void packetClockTest() {
+    constexpr int64_t origin = 90000000;
+    constexpr int64_t period = 100000; // 480 frames at 48 kHz.
+    const AudioFormat stereo{48000, 2, 3};
+    AudioPacketClock clock(stereo);
+    std::vector<float> signal(960);
+    for (size_t i = 0; i < signal.size(); ++i) signal[i] = float(std::sin(i * .037));
+    constexpr int jitter[] = {0, 3600, -800, 200, -500, 300};
+    for (int i = 0; i < 1200; ++i) {
+        const auto start = origin + i * period;
+        // The DJI sends consecutive frames with QPC readings that fluctuate
+        // by about 20 samples. A late or untimed packet is still continuous.
+        auto packet = signal;
+        const auto placed = clock.place(packet, i * 480, i % 53 == 2 ? 0 : start + jitter[i % 6],
+                                        start + (i % 53 == 2 ? 900000 : period), i == 0);
+        require(placed == start && packet == signal, "Timestamp jitter cut or stretched contiguous PCM.");
+    }
+    auto packet = signal;
+    auto resume = origin + 1201 * period;
+    require(clock.place(packet, 1201 * 480, resume, resume + period, false) == resume,
+            "A missing device packet must keep its gap.");
+    resume += 20 * period;
+    require(clock.place(packet, 1202 * 480, resume, resume + period, false) == resume,
+            "Loopback must retain the silent interval between active streams.");
+    resume += 3 * period;
+    require(clock.place(packet, 0, resume, resume + period, true) == resume,
+            "A restarted device must establish a new capture time.");
+    for (const int drift : {-50, 50}) { // +/- 500 ppm, ten minutes.
+        AudioPacketClock drifting(stereo);
+        int64_t written = 0;
+        for (int i = 0; i < 60000; ++i) {
+            packet = signal;
+            const auto measured = origin + int64_t(i) * (period + drift);
+            const auto time = drifting.place(packet, i * 480, measured, measured + period, false);
+            require(time == origin + (written * 10000000 + 24000) / 48000,
+                    "Drift correction created an overlap or gap.");
+            require(std::abs(time - measured) < 15000, "Audio drift accumulated against the video clock.");
+            require(packet[0] == signal[0] && packet[1] == signal[1] &&
+                    packet[packet.size() - 2] == signal[958] && packet.back() == signal.back(),
+                    "Drift correction changed the join between packets.");
+            written += packet.size() / 2;
+        }
+    }
+}
 void mixerTest() {
     AudioMixBuffer mix(true);
     // Independent callbacks arrive in either order, but simultaneous samples
@@ -212,6 +256,7 @@ int main(int argc, char **argv) {
         }
         check(MFStartup(MF_VERSION), "Start multimedia");
         std::filesystem::create_directories(directory);
+        packetClockTest();
         mixerTest();
         masterTest(directory / L"master.wav");
         int index = 0;

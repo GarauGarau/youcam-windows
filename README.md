@@ -99,6 +99,11 @@ Packets and pictures captured immediately before Pause or Stop can arrive up
 to 250 ms later and still land at the correct position. The final video frame
 covers the last recorded audio sample.
 
+Version 2.1.5 fixes crackling when a microphone delivers consecutive samples
+with uneven packet timestamps. YouCam keeps these packets together and adjusts
+gradually for sustained clock drift to keep the WAV and MP4 in sync with video.
+Missing packets and idle PC playback retain their place on the timeline.
+
 ## Build
 
 Install Microsoft C++ Build Tools with the Windows SDK and CMake. From a Developer Command Prompt:

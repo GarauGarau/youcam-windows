@@ -2,6 +2,10 @@ Fork of [antirez/youcam](https://github.com/antirez/youcam), adapted for Windows
 
 Download **YouCam.exe** below and run it. No installation needed. The ZIP also includes the README and license.
 
+Version 2.1.5 fixes crackling caused by fluctuating microphone packet timestamps.
+It preserves consecutive samples and compensates gradually for clock drift in both
+the WAV master and MP4 audio.
+
 - Native C++ screen and webcam recording, with no additional runtime to install.
 - Screen, area, window with optional webcam overlay, webcam only, and full-screen camera stage.
 - Webcam cropping, shadows and an animated stage background.
